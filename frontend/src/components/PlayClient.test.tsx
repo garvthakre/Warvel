@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as pollClient from '@/pollClient';
 import { buildShareText } from './ShareButton';
 import { PlayClient } from './PlayClient';
 
@@ -213,6 +214,132 @@ describe('PlayClient full match flow', () => {
       vi.advanceTimersByTime(60);
     });
     expect(screen.getByText('Draft 2 of 4')).toBeTruthy();
+  });
+
+  it('shows 8-10s searching screen and falls back to bot when no rival is found', async () => {
+    window.localStorage.setItem('doomsday_draft_side', 'avengers');
+
+    render(
+      <PlayClient
+        rng={createSeededRng(5)}
+        searchTimeoutMsOverride={400}
+        fallbackBeatMsOverride={40}
+      />
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('Searching for rival')).toBeTruthy();
+    expect(screen.getByText('Scanning...')).toBeTruthy();
+
+    await act(async () => {
+      vi.advanceTimersByTime(410);
+    });
+    expect(screen.getByText('No rival online — deploying bot')).toBeTruthy();
+
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(screen.getByText('Draft 1 of 4')).toBeTruthy();
+  });
+
+  it('connects to live PvP match over WebSocket when a rival is found', async () => {
+    window.localStorage.setItem('doomsday_draft_side', 'avengers');
+    vi.spyOn(pollClient, 'buildMatchWsUrl').mockReturnValue(
+      'ws://localhost:8000/ws/match?side=avengers'
+    );
+
+    const sentFrames: string[] = [];
+    let latestSocket: {
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onerror: (() => void) | null;
+      onclose: (() => void) | null;
+      send: (d: string) => void;
+      close: () => void;
+    } | null = null;
+
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() {
+        // eslint-disable-next-line @typescript-eslint/no-this-alias
+        latestSocket = this;
+      }
+      send(data: string) {
+        sentFrames.push(data);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    vi.stubGlobal('WebSocket', MockWebSocket);
+
+    try {
+      render(<PlayClient searchTimeoutMsOverride={9000} />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('Searching for rival')).toBeTruthy();
+      expect(latestSocket).not.toBeNull();
+
+      await act(async () => {
+        latestSocket?.onopen?.();
+        latestSocket?.onmessage?.({
+          data: JSON.stringify({ type: 'SEARCHING' }),
+        });
+        latestSocket?.onmessage?.({
+          data: JSON.stringify({
+            type: 'MATCH_FOUND',
+            matchId: 'm1',
+            yourSide: 'avengers',
+            rivalSide: 'avengers',
+            statOrder: ['strength', 'intellect', 'speed', 'magic'],
+          }),
+        });
+      });
+
+      expect(screen.getByText('Rival found')).toBeTruthy();
+
+      await act(async () => {
+        latestSocket?.onmessage?.({
+          data: JSON.stringify({
+            type: 'DRAFT_PAIR',
+            pairIndex: 0,
+            picker: 'you',
+            timeoutMs: 10000,
+            pair: [
+              { id: 'thor', hint: 'Calls down storm lightning; skips the strategy.' },
+              { id: 'doctor-doom', hint: 'Iron monarch forged in science and dark magic.' },
+            ],
+          }),
+        });
+      });
+
+      expect(screen.getByText('LIVE PVP')).toBeTruthy();
+      expect(screen.getByText('Draft 1 of 4')).toBeTruthy();
+
+      const draftButtons = screen
+        .getAllByRole('button')
+        .filter((b) => b.getAttribute('aria-pressed') !== null);
+      fireEvent.click(draftButtons[0]);
+      fireEvent.click(screen.getByRole('button', { name: 'Lock in' }));
+
+      expect(sentFrames.some((f) => f.includes('"DRAFT_PICK"') && f.includes('"thor"'))).toBe(
+        true
+      );
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
   });
 
   it('formats share text per section 11 without em dashes', () => {
