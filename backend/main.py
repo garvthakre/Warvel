@@ -7,12 +7,13 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from matchmaking import MatchConfig, MatchmakingManager
 from redis_client import RedisBackend, create_redis_client
 
 logger = logging.getLogger("warvel.poll")
@@ -68,8 +69,13 @@ def extract_client_ip(request: Request) -> str:
     return "unknown"
 
 
-def create_app(redis_override: RedisBackend | None = None) -> FastAPI:
+def create_app(
+    redis_override: RedisBackend | None = None,
+    match_config_override: MatchConfig | None = None,
+) -> FastAPI:
     app = FastAPI(title="Warvel Poll API", docs_url=None, redoc_url=None)
+    matchmaker = MatchmakingManager(config=match_config_override)
+    app.state.matchmaker = matchmaker
 
     allowed_origins = get_allowed_origins()
     app.add_middleware(
@@ -200,6 +206,50 @@ def create_app(redis_override: RedisBackend | None = None) -> FastAPI:
                 "updatedAt": int(time.time() * 1000),
             },
         )
+
+    @app.websocket("/ws/match")
+    async def ws_match(websocket: WebSocket, side: str = "avengers") -> None:
+        clean_side = side.strip().lower()
+        if clean_side not in ("avengers", "doom"):
+            await websocket.close(code=4000)
+            return
+
+        await websocket.accept()
+        ticket, room = await matchmaker.enqueue_or_match(
+            websocket, clean_side  # type: ignore[arg-type]
+        )
+        if ticket is None and room is None:
+            await websocket.send_json({"type": "QUEUE_FULL"})
+            await websocket.close(code=4008)
+            return
+
+        if ticket is not None:
+            await websocket.send_json({"type": "SEARCHING"})
+
+        try:
+            while True:
+                data = await websocket.receive_json()
+                if not isinstance(data, dict):
+                    continue
+                if data.get("type") == "CANCEL_SEARCH":
+                    await matchmaker.remove_ticket(websocket)
+                    await websocket.close(code=1000)
+                    return
+
+                active = matchmaker.get_room_for_ws(websocket)
+                if active is not None:
+                    active_room, slot_idx = active
+                    await active_room.handle_message(slot_idx, data)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            logger.exception("WebSocket match error")
+        finally:
+            await matchmaker.remove_ticket(websocket)
+            active = matchmaker.get_room_for_ws(websocket)
+            if active is not None:
+                active_room, slot_idx = active
+                await active_room.handle_disconnect(slot_idx)
 
     return app
 
