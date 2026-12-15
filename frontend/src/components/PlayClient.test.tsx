@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as pollClient from '@/pollClient';
@@ -283,7 +284,11 @@ describe('PlayClient full match flow', () => {
     vi.stubGlobal('WebSocket', MockWebSocket);
 
     try {
-      render(<PlayClient searchTimeoutMsOverride={9000} />);
+      render(
+        <StrictMode>
+          <PlayClient searchTimeoutMsOverride={9000} />
+        </StrictMode>
+      );
       await act(async () => {
         await Promise.resolve();
       });
@@ -296,6 +301,11 @@ describe('PlayClient full match flow', () => {
         latestSocket?.onmessage?.({
           data: JSON.stringify({ type: 'SEARCHING' }),
         });
+      });
+
+      expect(screen.getByText('Queue active')).toBeTruthy();
+
+      await act(async () => {
         latestSocket?.onmessage?.({
           data: JSON.stringify({
             type: 'MATCH_FOUND',
