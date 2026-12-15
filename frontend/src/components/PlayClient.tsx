@@ -2,15 +2,16 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import { trackEvent } from '@/analytics';
 import { Card } from '@/components/Card';
 import { Footer } from '@/components/Footer';
 import { SideEmblem } from '@/components/LandingClient';
+import { SearchMatchScreen, type SearchStatus } from '@/components/SearchMatchScreen';
 import { ShareButton } from '@/components/ShareButton';
 import { SideBand } from '@/components/SideBand';
 import { Tray } from '@/components/Tray';
-import type { Side, StatKey } from '@/config';
+import { APP_CONFIG, type Side, type StatKey } from '@/config';
 import charactersJson from '@/data/characters.json';
 import {
   dealMatch,
@@ -30,12 +31,25 @@ import {
   type RoundResult,
 } from '@/game';
 import type { ResultMediaMap } from '@/lib/artFiles';
+import { buildMatchWsUrl } from '@/pollClient';
 import { getStoredSide, getVotedSide } from '@/storage';
 
-type GamePhase = 'DRAFT' | 'RECAP' | 'BATTLE' | 'RESULT';
+type GamePhase = 'SEARCHING' | 'DRAFT' | 'RECAP' | 'BATTLE' | 'RESULT';
+type MatchMode = 'bot' | 'pvp';
 
 interface MatchState {
+  mode: MatchMode;
   phase: GamePhase;
+  searchStatus: SearchStatus;
+  pvpRivalSide: Side | null;
+  pvpPicker: 'you' | 'rival';
+  pvpDraftTimeoutMs: number;
+  pvpRevealMs: number;
+  pvpBattleTimeoutMs: number;
+  pvpUnusedRivalCount: number;
+  pvpWaitingRival: boolean;
+  pvpRivalLockedIn: boolean;
+  pvpBotTakeover: boolean;
   pairs: DraftPair[];
   statOrder: StatKey[];
   pairIndex: number;
@@ -57,15 +71,49 @@ interface MatchState {
 }
 
 type MatchAction =
-  | { type: 'RESET'; pairs: DraftPair[]; statOrder: StatKey[] }
+  | { type: 'START_SEARCHING' }
+  | { type: 'SET_SEARCH_STATUS'; status: SearchStatus; rivalSide?: Side | null }
+  | { type: 'RESET_BOT'; pairs: DraftPair[]; statOrder: StatKey[] }
+  | { type: 'PVP_MATCH_FOUND'; rivalSide: Side; statOrder: StatKey[] }
+  | {
+      type: 'PVP_DRAFT_PAIR';
+      pairIndex: number;
+      picker: 'you' | 'rival';
+      timeoutMs: number;
+      pair: DraftPair;
+    }
+  | {
+      type: 'PVP_DRAFT_REVEAL';
+      pairIndex: number;
+      picker: 'you' | 'rival';
+      revealMs: number;
+      cards: DraftPair;
+      pickedCardId: string;
+      yourHand: Character[];
+      rivalCard: Character;
+    }
+  | { type: 'PVP_RECAP'; statOrder: StatKey[]; yourHand: Character[] }
+  | {
+      type: 'PVP_BATTLE_ROUND';
+      roundIndex: number;
+      stat: StatKey;
+      timeoutMs: number;
+      unusedRivalCount: number;
+    }
+  | { type: 'PVP_RIVAL_LOCKED_IN' }
+  | { type: 'PVP_SET_WAITING'; waiting: boolean }
+  | { type: 'PVP_ROUND_RESULT'; result: RoundResult }
+  | {
+      type: 'PVP_MATCH_RESULT';
+      matchResult: MatchResult;
+      roundResults: RoundResult[];
+      mediaRoll: number;
+    }
+  | { type: 'PVP_RIVAL_BOT_TAKEOVER' }
   | { type: 'SELECT_DRAFT_CARD'; cardId: string }
   | { type: 'PLAYER_REVEAL_PICK'; cardId: string }
   | { type: 'START_BOT_THINKING' }
-  | {
-      type: 'BOT_REVEAL_PICK';
-      cardId: string;
-      taunt: string;
-    }
+  | { type: 'BOT_REVEAL_PICK'; cardId: string; taunt: string }
   | { type: 'COMMIT_DRAFT_PICK'; cardId: string }
   | { type: 'START_BATTLE' }
   | { type: 'SELECT_BATTLE_CARD'; cardId: string }
@@ -74,7 +122,18 @@ type MatchAction =
 
 function createEmptyState(): MatchState {
   return {
-    phase: 'DRAFT',
+    mode: 'bot',
+    phase: 'SEARCHING',
+    searchStatus: 'searching',
+    pvpRivalSide: null,
+    pvpPicker: 'you',
+    pvpDraftTimeoutMs: 10_000,
+    pvpRevealMs: 2_200,
+    pvpBattleTimeoutMs: 12_000,
+    pvpUnusedRivalCount: 4,
+    pvpWaitingRival: false,
+    pvpRivalLockedIn: false,
+    pvpBotTakeover: false,
     pairs: [],
     statOrder: [],
     pairIndex: 0,
@@ -96,16 +155,160 @@ function createEmptyState(): MatchState {
   };
 }
 
+function maskToDraftCharacter(raw: { id: string; hint: string }): Character {
+  return {
+    id: raw.id,
+    name: '',
+    side: 'hero',
+    team: '',
+    strength: 0,
+    intellect: 0,
+    speed: 0,
+    magic: 0,
+    hint: raw.hint,
+  };
+}
+
 function matchReducer(state: MatchState, action: MatchAction): MatchState {
   switch (action.type) {
-    case 'RESET':
+    case 'START_SEARCHING':
       return {
         ...createEmptyState(),
+        phase: 'SEARCHING',
+        searchStatus: 'searching',
+      };
+    case 'SET_SEARCH_STATUS':
+      return {
+        ...state,
+        searchStatus: action.status,
+        pvpRivalSide:
+          action.rivalSide !== undefined ? action.rivalSide : state.pvpRivalSide,
+      };
+    case 'RESET_BOT':
+      return {
+        ...createEmptyState(),
+        mode: 'bot',
+        phase: 'DRAFT',
         pairs: action.pairs,
         statOrder: action.statOrder,
       };
+    case 'PVP_MATCH_FOUND':
+      return {
+        ...createEmptyState(),
+        mode: 'pvp',
+        phase: 'SEARCHING',
+        searchStatus: 'found',
+        pvpRivalSide: action.rivalSide,
+        statOrder: action.statOrder,
+      };
+    case 'PVP_DRAFT_PAIR': {
+      const nextPairs = [...state.pairs];
+      nextPairs[action.pairIndex] = action.pair;
+      return {
+        ...state,
+        mode: 'pvp',
+        phase: 'DRAFT',
+        pairs: nextPairs,
+        pairIndex: action.pairIndex,
+        pvpPicker: action.picker,
+        pvpDraftTimeoutMs: action.timeoutMs,
+        pvpWaitingRival: false,
+        selectedDraftCardId: null,
+        botPickedCardId: null,
+        botThinking: action.picker === 'rival',
+        draftRevealing: false,
+      };
+    }
+    case 'PVP_DRAFT_REVEAL': {
+      const nextPairs = [...state.pairs];
+      nextPairs[action.pairIndex] = action.cards;
+      return {
+        ...state,
+        pairs: nextPairs,
+        pairIndex: action.pairIndex,
+        pvpPicker: action.picker,
+        pvpRevealMs: action.revealMs,
+        botThinking: false,
+        draftRevealing: true,
+        pvpWaitingRival: false,
+        selectedDraftCardId:
+          action.picker === 'you' ? action.pickedCardId : null,
+        botPickedCardId:
+          action.picker === 'rival' ? action.pickedCardId : null,
+        playerHand: action.yourHand,
+        botHand: [...state.botHand, action.rivalCard],
+      };
+    }
+    case 'PVP_RECAP':
+      return {
+        ...state,
+        phase: 'RECAP',
+        statOrder: action.statOrder,
+        playerHand: action.yourHand,
+        draftRevealing: false,
+        botThinking: false,
+        pvpWaitingRival: false,
+        selectedDraftCardId: null,
+        botPickedCardId: null,
+      };
+    case 'PVP_BATTLE_ROUND':
+      return {
+        ...state,
+        phase: 'BATTLE',
+        roundIndex: action.roundIndex,
+        pvpBattleTimeoutMs: action.timeoutMs,
+        pvpUnusedRivalCount: action.unusedRivalCount,
+        pvpWaitingRival: false,
+        pvpRivalLockedIn: false,
+        currentRoundResult: null,
+        selectedBattleCardId: null,
+      };
+    case 'PVP_RIVAL_LOCKED_IN':
+      return {
+        ...state,
+        pvpRivalLockedIn: true,
+      };
+    case 'PVP_SET_WAITING':
+      return {
+        ...state,
+        pvpWaitingRival: action.waiting,
+      };
+    case 'PVP_ROUND_RESULT':
+      return {
+        ...state,
+        currentRoundResult: action.result,
+        roundResults: [...state.roundResults, action.result],
+        playedPlayerIds: [
+          ...state.playedPlayerIds,
+          action.result.playerCard.id,
+        ],
+        playedBotIds: [...state.playedBotIds, action.result.botCard.id],
+        pvpWaitingRival: false,
+        pvpRivalLockedIn: false,
+        selectedBattleCardId: null,
+      };
+    case 'PVP_MATCH_RESULT':
+      return {
+        ...state,
+        phase: 'RESULT',
+        currentRoundResult: null,
+        roundResults: action.roundResults,
+        matchResult: action.matchResult,
+        resultMediaRoll: action.mediaRoll,
+        pvpWaitingRival: false,
+      };
+    case 'PVP_RIVAL_BOT_TAKEOVER':
+      return {
+        ...state,
+        pvpBotTakeover: true,
+      };
     case 'SELECT_DRAFT_CARD':
-      if (state.phase !== 'DRAFT' || state.botThinking || state.draftRevealing) {
+      if (
+        state.phase !== 'DRAFT' ||
+        state.botThinking ||
+        state.draftRevealing ||
+        (state.mode === 'pvp' && state.pvpPicker !== 'you')
+      ) {
         return state;
       }
       return { ...state, selectedDraftCardId: action.cardId };
@@ -167,7 +370,13 @@ function matchReducer(state: MatchState, action: MatchAction): MatchState {
         currentRoundResult: null,
       };
     case 'SELECT_BATTLE_CARD':
-      if (state.phase !== 'BATTLE' || state.currentRoundResult) return state;
+      if (
+        state.phase !== 'BATTLE' ||
+        state.currentRoundResult ||
+        (state.mode === 'pvp' && state.pvpWaitingRival)
+      ) {
+        return state;
+      }
       return { ...state, selectedBattleCardId: action.cardId };
     case 'RESOLVE_ROUND':
       return {
@@ -215,6 +424,9 @@ interface PlayClientProps {
   slideMsOverride?: number;
   draftPickTimeoutMs?: number;
   draftRevealMs?: number;
+  searchTimeoutMsOverride?: number;
+  fallbackBeatMsOverride?: number;
+  skipMatchmaking?: boolean;
   artMap?: Record<string, string>;
   resultMediaMap?: ResultMediaMap;
 }
@@ -229,6 +441,9 @@ export function PlayClient({
   slideMsOverride,
   draftPickTimeoutMs = DEFAULT_DRAFT_PICK_TIMEOUT_MS,
   draftRevealMs,
+  searchTimeoutMsOverride,
+  fallbackBeatMsOverride,
+  skipMatchmaking = false,
   artMap = {},
   resultMediaMap = {},
 }: PlayClientProps) {
@@ -243,17 +458,246 @@ export function PlayClient({
   const [pickSecondsLeft, setPickSecondsLeft] = useState(
     Math.ceil(draftPickTimeoutMs / 1000)
   );
+  const [battleSecondsLeft, setBattleSecondsLeft] = useState(12);
   const [state, dispatch] = useReducer(matchReducer, undefined, createEmptyState);
   const startedTrackedRef = useRef(false);
   const completedTrackedRef = useRef(false);
   const selectedDraftIdRef = useRef<string | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const searchCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     selectedDraftIdRef.current = state.selectedDraftCardId;
   }, [state.selectedDraftCardId]);
 
-  // Redirect to / only if the visitor has never chosen/voted a side yet;
-  // otherwise deal a purely random match client-side.
+  const closeActiveWs = useCallback(() => {
+    if (searchCleanupRef.current) {
+      searchCleanupRef.current();
+      searchCleanupRef.current = null;
+    }
+    if (wsRef.current) {
+      try {
+        wsRef.current.close();
+      } catch {
+        // Ignore close errors
+      }
+      wsRef.current = null;
+    }
+  }, []);
+
+  const launchBotMatch = useCallback(
+    (side: Side) => {
+      const { pairs, statOrder } = dealMatch(
+        charactersJson as Character[],
+        rng
+      );
+      dispatch({ type: 'RESET_BOT', pairs, statOrder });
+      trackEvent({ name: 'match_started', props: { side } });
+    },
+    [rng]
+  );
+
+  const startMatchmakingOrBot = useCallback(
+    (side: Side) => {
+      closeActiveWs();
+      const wsUrl = buildMatchWsUrl(side);
+      const searchWindowMs =
+        searchTimeoutMsOverride ?? APP_CONFIG.matchmaking.searchTimeoutMs;
+      const fallbackBeatMs =
+        fallbackBeatMsOverride ?? APP_CONFIG.matchmaking.fallbackBeatMs;
+
+      // Skip straight to bot when requested or when no backend URL is configured in unit tests
+      if (
+        skipMatchmaking ||
+        (searchTimeoutMsOverride === undefined && wsUrl === null)
+      ) {
+        launchBotMatch(side);
+        return;
+      }
+
+      dispatch({ type: 'START_SEARCHING' });
+      let settled = false;
+      let fallbackBeatTimer: number | undefined;
+      let graceTimer: number | undefined;
+      const triggerBotFallback = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(searchTimer);
+        if (graceTimer !== undefined) window.clearTimeout(graceTimer);
+        if (wsRef.current) {
+          try {
+            wsRef.current.send(JSON.stringify({ type: 'CANCEL_SEARCH' }));
+            wsRef.current.close();
+          } catch {
+            // Ignore close errors
+          }
+          wsRef.current = null;
+        }
+        dispatch({ type: 'SET_SEARCH_STATUS', status: 'fallback_bot' });
+        setAnnouncement('No online rival found. Starting bot match.');
+        fallbackBeatTimer = window.setTimeout(() => {
+          launchBotMatch(side);
+        }, Math.max(fallbackBeatMs, 20));
+      };
+
+      const searchTimer = window.setTimeout(triggerBotFallback, searchWindowMs);
+
+      if (wsUrl && typeof WebSocket !== 'undefined') {
+        try {
+          const ws = new WebSocket(wsUrl);
+          wsRef.current = ws;
+
+          graceTimer = window.setTimeout(() => {
+            if (!settled && ws.readyState !== WebSocket.OPEN) {
+              triggerBotFallback();
+            }
+          }, Math.min(searchWindowMs, APP_CONFIG.matchmaking.wsConnectGraceMs));
+
+          ws.onopen = () => {
+            if (graceTimer !== undefined) window.clearTimeout(graceTimer);
+          };
+
+          ws.onerror = () => {
+            if (!settled) {
+              triggerBotFallback();
+            }
+          };
+
+          ws.onclose = () => {
+            if (!settled) {
+              triggerBotFallback();
+            }
+          };
+
+          ws.onmessage = (event) => {
+            try {
+              const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+              const type = String(msg.type ?? '');
+
+              if (type === 'MATCH_FOUND') {
+                settled = true;
+                if (searchTimer !== undefined) window.clearTimeout(searchTimer);
+                if (graceTimer !== undefined) window.clearTimeout(graceTimer);
+                const rSide = (msg.rivalSide as Side) ?? getRivalSide(side);
+                setAnnouncement('Online rival found.');
+                trackEvent({ name: 'match_started', props: { side } });
+                dispatch({
+                  type: 'PVP_MATCH_FOUND',
+                  rivalSide: rSide,
+                  statOrder: (msg.statOrder as StatKey[]) ?? [],
+                });
+                return;
+              }
+
+              if (type === 'QUEUE_FULL') {
+                triggerBotFallback();
+                return;
+              }
+
+              if (type === 'DRAFT_PAIR') {
+                const rawPair = msg.pair as Array<{ id: string; hint: string }>;
+                dispatch({
+                  type: 'PVP_DRAFT_PAIR',
+                  pairIndex: Number(msg.pairIndex ?? 0),
+                  picker: msg.picker === 'you' ? 'you' : 'rival',
+                  timeoutMs: Number(msg.timeoutMs ?? 10_000),
+                  pair: [
+                    maskToDraftCharacter(rawPair[0]),
+                    maskToDraftCharacter(rawPair[1]),
+                  ],
+                });
+                return;
+              }
+
+              if (type === 'DRAFT_REVEAL') {
+                const cards = msg.cards as [Character, Character];
+                const yourCard = msg.yourCard as Character;
+                setAnnouncement(`You drafted ${yourCard.name}.`);
+                dispatch({
+                  type: 'PVP_DRAFT_REVEAL',
+                  pairIndex: Number(msg.pairIndex ?? 0),
+                  picker: msg.picker === 'you' ? 'you' : 'rival',
+                  revealMs: Number(msg.revealMs ?? 2_200),
+                  cards: [cards[0], cards[1]],
+                  pickedCardId: String(msg.pickedCardId ?? ''),
+                  yourHand: (msg.yourHand as Character[]) ?? [],
+                  rivalCard: msg.rivalCard as Character,
+                });
+                return;
+              }
+
+              if (type === 'RECAP') {
+                dispatch({
+                  type: 'PVP_RECAP',
+                  statOrder: (msg.statOrder as StatKey[]) ?? [],
+                  yourHand: (msg.yourHand as Character[]) ?? [],
+                });
+                return;
+              }
+
+              if (type === 'BATTLE_ROUND') {
+                dispatch({
+                  type: 'PVP_BATTLE_ROUND',
+                  roundIndex: Number(msg.roundIndex ?? 0),
+                  stat: msg.stat as StatKey,
+                  timeoutMs: Number(msg.timeoutMs ?? 12_000),
+                  unusedRivalCount: Number(msg.unusedRivalCount ?? 1),
+                });
+                return;
+              }
+
+              if (type === 'RIVAL_LOCKED_IN') {
+                dispatch({ type: 'PVP_RIVAL_LOCKED_IN' });
+                return;
+              }
+
+              if (type === 'ROUND_RESULT') {
+                const res = msg.result as RoundResult;
+                dispatch({ type: 'PVP_ROUND_RESULT', result: res });
+                return;
+              }
+
+              if (type === 'MATCH_RESULT') {
+                dispatch({
+                  type: 'PVP_MATCH_RESULT',
+                  matchResult: msg.matchResult as MatchResult,
+                  roundResults: (msg.roundResults as RoundResult[]) ?? [],
+                  mediaRoll: rng(),
+                });
+                return;
+              }
+
+              if (type === 'RIVAL_BOT_TAKEOVER') {
+                setAnnouncement('Rival disconnected. Bot took over.');
+                dispatch({ type: 'PVP_RIVAL_BOT_TAKEOVER' });
+              }
+            } catch {
+              // Ignore malformed frames
+            }
+          };
+        } catch {
+          triggerBotFallback();
+        }
+      }
+
+      searchCleanupRef.current = () => {
+        settled = true;
+        if (searchTimer !== undefined) window.clearTimeout(searchTimer);
+        if (graceTimer !== undefined) window.clearTimeout(graceTimer);
+        if (fallbackBeatTimer !== undefined) window.clearTimeout(fallbackBeatTimer);
+      };
+    },
+    [
+      closeActiveWs,
+      fallbackBeatMsOverride,
+      launchBotMatch,
+      rng,
+      searchTimeoutMsOverride,
+      skipMatchmaking,
+    ]
+  );
+
+  // Redirect to / if no stored/voted side; otherwise start matchmaking search
   useEffect(() => {
     if (!mounted) return;
     if (!playerSide) {
@@ -263,22 +707,40 @@ export function PlayClient({
     if (!startedTrackedRef.current) {
       startedTrackedRef.current = true;
       queueMicrotask(() => {
-        const { pairs, statOrder } = dealMatch(
-          charactersJson as Character[],
-          rng
-        );
-        dispatch({ type: 'RESET', pairs, statOrder });
-        trackEvent({ name: 'match_started', props: { side: playerSide } });
+        startMatchmakingOrBot(playerSide);
       });
     }
-  }, [mounted, playerSide, rng, router]);
+  }, [mounted, playerSide, router, startMatchmakingOrBot]);
 
-  const rivalSide: Side = playerSide ? getRivalSide(playerSide) : 'doom';
-  const rivalName = rivalSide === 'doom' ? 'Doom' : 'Avengers';
+  useEffect(() => {
+    return () => {
+      closeActiveWs();
+    };
+  }, [closeActiveWs]);
+
+  const rivalSide: Side =
+    state.mode === 'pvp' && state.pvpRivalSide
+      ? state.pvpRivalSide
+      : playerSide
+        ? getRivalSide(playerSide)
+        : 'doom';
+  const rivalBaseName = rivalSide === 'doom' ? 'Doom' : 'Avengers';
+  const rivalName =
+    state.mode === 'pvp'
+      ? state.pvpBotTakeover
+        ? `${rivalBaseName} Bot`
+        : `Rival (${rivalBaseName})`
+      : rivalBaseName;
+
+  const activeDraftTimeoutMs =
+    state.mode === 'pvp' ? state.pvpDraftTimeoutMs : draftPickTimeoutMs;
   const revealDurationMs =
-    draftRevealMs ?? (slideMsOverride !== undefined ? slideMsOverride : DEFAULT_DRAFT_REVEAL_MS);
+    state.mode === 'pvp'
+      ? state.pvpRevealMs
+      : draftRevealMs ??
+        (slideMsOverride !== undefined ? slideMsOverride : DEFAULT_DRAFT_REVEAL_MS);
 
-  // Handle player draft pick timeout (Pairs 1 and 3): auto-lock highlighted or random card
+  // Local bot-mode player draft pick timeout (Pairs 1 and 3) & PvP visual countdown readout
   useEffect(() => {
     if (
       !playerSide ||
@@ -288,54 +750,97 @@ export function PlayClient({
     ) {
       return;
     }
-    const picker = getDraftPicker(state.pairIndex);
+    const picker =
+      state.mode === 'pvp'
+        ? state.pvpPicker === 'you'
+          ? 'player'
+          : 'bot'
+        : getDraftPicker(state.pairIndex);
     if (picker !== 'player') return;
 
     const pair = state.pairs[state.pairIndex];
     if (!pair) return;
 
-    const deadline = Date.now() + draftPickTimeoutMs;
+    const deadline = Date.now() + activeDraftTimeoutMs;
     const syncId = window.setTimeout(() => {
-      setPickSecondsLeft(Math.max(1, Math.ceil(draftPickTimeoutMs / 1000)));
+      setPickSecondsLeft(Math.max(1, Math.ceil(activeDraftTimeoutMs / 1000)));
     }, 0);
     const tickId = window.setInterval(() => {
       const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       setPickSecondsLeft(remaining);
     }, 200);
 
-    const timeoutId = window.setTimeout(() => {
-      setPickSecondsLeft(0);
-      const chosenId =
-        selectedDraftIdRef.current ?? pair[rng() < 0.5 ? 0 : 1].id;
-      const chosenCard = pair.find((c) => c.id === chosenId);
-      if (chosenCard) {
-        setAnnouncement(`Time up. You drafted ${chosenCard.name}.`);
-      }
-      trackEvent({
-        name: 'draft_pick',
-        props: { pair: state.pairIndex + 1, picker: 'player' },
-      });
-      dispatch({ type: 'PLAYER_REVEAL_PICK', cardId: chosenId });
-    }, draftPickTimeoutMs);
+    let timeoutId: number | undefined;
+    if (state.mode === 'bot') {
+      timeoutId = window.setTimeout(() => {
+        setPickSecondsLeft(0);
+        const chosenId =
+          selectedDraftIdRef.current ?? pair[rng() < 0.5 ? 0 : 1].id;
+        const chosenCard = pair.find((c) => c.id === chosenId);
+        if (chosenCard) {
+          setAnnouncement(`Time up. You drafted ${chosenCard.name}.`);
+        }
+        trackEvent({
+          name: 'draft_pick',
+          props: { pair: state.pairIndex + 1, picker: 'player' },
+        });
+        dispatch({ type: 'PLAYER_REVEAL_PICK', cardId: chosenId });
+      }, activeDraftTimeoutMs);
+    }
 
     return () => {
       window.clearTimeout(syncId);
       window.clearInterval(tickId);
-      window.clearTimeout(timeoutId);
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     playerSide,
+    state.mode,
     state.phase,
     state.pairIndex,
+    state.pvpPicker,
     state.draftRevealing,
     state.pairs.length,
-    draftPickTimeoutMs,
+    activeDraftTimeoutMs,
   ]);
 
-  // Handle bot turns during DRAFT (pairs 2 and 4)
+  // PvP battle round countdown readout
   useEffect(() => {
     if (
+      state.mode !== 'pvp' ||
+      state.phase !== 'BATTLE' ||
+      state.currentRoundResult !== null
+    ) {
+      return;
+    }
+    const deadline = Date.now() + state.pvpBattleTimeoutMs;
+    const syncId = window.setTimeout(() => {
+      setBattleSecondsLeft(
+        Math.max(1, Math.ceil(state.pvpBattleTimeoutMs / 1000))
+      );
+    }, 0);
+    const tickId = window.setInterval(() => {
+      setBattleSecondsLeft(
+        Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+      );
+    }, 200);
+    return () => {
+      window.clearTimeout(syncId);
+      window.clearInterval(tickId);
+    };
+  }, [
+    state.mode,
+    state.phase,
+    state.roundIndex,
+    state.currentRoundResult,
+    state.pvpBattleTimeoutMs,
+  ]);
+
+  // Handle bot turns during local bot DRAFT (pairs 2 and 4)
+  useEffect(() => {
+    if (
+      state.mode !== 'bot' ||
       !playerSide ||
       state.phase !== 'DRAFT' ||
       state.pairs.length === 0 ||
@@ -369,11 +874,12 @@ export function PlayClient({
       window.clearTimeout(thinkTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playerSide, state.phase, state.pairIndex, state.pairs.length]);
+  }, [state.mode, playerSide, state.phase, state.pairIndex, state.pairs.length]);
 
-  // Hold revealed pair briefly (with right-to-left timer line) before committing to trays
+  // Hold revealed pair briefly in local bot mode before committing to trays
   useEffect(() => {
     if (
+      state.mode !== 'bot' ||
       !playerSide ||
       state.phase !== 'DRAFT' ||
       !state.draftRevealing ||
@@ -394,6 +900,7 @@ export function PlayClient({
       window.clearTimeout(commitTimer);
     };
   }, [
+    state.mode,
     playerSide,
     state.phase,
     state.draftRevealing,
@@ -424,41 +931,78 @@ export function PlayClient({
     }
   }, [state.phase, state.matchResult, playerSide]);
 
-  if (!mounted || !playerSide || state.pairs.length === 0) {
+  if (!mounted || !playerSide) {
+    return null;
+  }
+
+  if (state.phase !== 'SEARCHING' && state.pairs.length === 0 && state.playerHand.length === 0) {
     return null;
   }
 
   const phaseLabel =
-    state.phase === 'DRAFT'
-      ? `Draft ${state.pairIndex + 1} of 4`
-      : state.phase === 'RECAP'
-        ? 'Recap'
-        : state.phase === 'BATTLE'
-          ? `Round ${state.roundIndex + 1} of 4`
-          : 'Result';
+    state.phase === 'SEARCHING'
+      ? 'Matchmaking'
+      : state.phase === 'DRAFT'
+        ? `Draft ${state.pairIndex + 1} of 4`
+        : state.phase === 'RECAP'
+          ? 'Recap'
+          : state.phase === 'BATTLE'
+            ? `Round ${state.roundIndex + 1} of 4`
+            : 'Result';
+
+  const handleCancelSearch = () => {
+    closeActiveWs();
+    router.replace('/');
+  };
 
   const handleLockInDraft = () => {
     if (!state.selectedDraftCardId || state.draftRevealing) return;
     const chosenId = state.selectedDraftCardId;
+    trackEvent({
+      name: 'draft_pick',
+      props: { pair: state.pairIndex + 1, picker: 'player' },
+    });
+
+    if (state.mode === 'pvp') {
+      wsRef.current?.send(
+        JSON.stringify({
+          type: 'DRAFT_PICK',
+          pairIndex: state.pairIndex,
+          cardId: chosenId,
+        })
+      );
+      return;
+    }
+
     const currentPair = state.pairs[state.pairIndex];
     const chosenCard = currentPair.find((c) => c.id === chosenId);
     if (chosenCard) {
       setAnnouncement(`You drafted ${chosenCard.name}.`);
     }
-    trackEvent({
-      name: 'draft_pick',
-      props: { pair: state.pairIndex + 1, picker: 'player' },
-    });
     dispatch({ type: 'PLAYER_REVEAL_PICK', cardId: chosenId });
   };
 
   const handleContinueReveal = () => {
     if (!state.draftRevealing) return;
+    if (state.mode === 'pvp') {
+      dispatch({ type: 'PVP_SET_WAITING', waiting: true });
+      wsRef.current?.send(JSON.stringify({ type: 'DRAFT_CONTINUE' }));
+      return;
+    }
     const picker = getDraftPicker(state.pairIndex);
     const chosenId =
       picker === 'player' ? state.selectedDraftCardId : state.botPickedCardId;
     if (!chosenId) return;
     dispatch({ type: 'COMMIT_DRAFT_PICK', cardId: chosenId });
+  };
+
+  const handleStartBattle = () => {
+    if (state.mode === 'pvp') {
+      dispatch({ type: 'PVP_SET_WAITING', waiting: true });
+      wsRef.current?.send(JSON.stringify({ type: 'START_BATTLE' }));
+      return;
+    }
+    dispatch({ type: 'START_BATTLE' });
   };
 
   const unusedPlayerCards = state.playerHand.filter(
@@ -481,6 +1025,22 @@ export function PlayClient({
       forcedCard ??
       unusedPlayerCards.find((c) => c.id === state.selectedBattleCardId);
     if (!playerCard) return;
+
+    if (state.mode === 'pvp') {
+      dispatch({ type: 'PVP_SET_WAITING', waiting: true });
+      wsRef.current?.send(
+        JSON.stringify({
+          type: 'BATTLE_PICK',
+          roundIndex: state.roundIndex,
+          cardId: playerCard.id,
+        })
+      );
+      trackEvent({
+        name: 'battle_round',
+        props: { round: state.roundIndex + 1, result: 'draw' },
+      });
+      return;
+    }
 
     const botCard = pickBotBattleCard(unusedBotCards, stat, rng);
     const result = resolveRound(state.roundIndex, stat, playerCard, botCard);
@@ -511,17 +1071,29 @@ export function PlayClient({
     dispatch({ type: 'RESOLVE_ROUND', result });
   };
 
+  const handleNextRound = () => {
+    if (state.mode === 'pvp') {
+      dispatch({ type: 'PVP_SET_WAITING', waiting: true });
+      wsRef.current?.send(JSON.stringify({ type: 'NEXT_ROUND' }));
+      return;
+    }
+    dispatch({ type: 'NEXT_ROUND', mediaRoll: rng() });
+  };
+
   const handlePlayAgain = () => {
     completedTrackedRef.current = false;
-    const { pairs, statOrder } = dealMatch(charactersJson as Character[], rng);
     trackEvent({ name: 'play_again' });
-    trackEvent({ name: 'match_started', props: { side: playerSide } });
-    setAnnouncement('New match dealt.');
-    dispatch({ type: 'RESET', pairs, statOrder });
+    setAnnouncement('Starting new match.');
+    startMatchmakingOrBot(playerSide);
   };
 
   const currentPair = state.pairs[state.pairIndex];
-  const currentPicker = getDraftPicker(state.pairIndex);
+  const currentPicker =
+    state.mode === 'pvp'
+      ? state.pvpPicker === 'you'
+        ? 'player'
+        : 'bot'
+      : getDraftPicker(state.pairIndex);
   const currentRoundStat = state.statOrder[state.roundIndex];
   const isForcedFinalRound =
     state.phase === 'BATTLE' &&
@@ -540,14 +1112,32 @@ export function PlayClient({
         <div className="flex items-center justify-between px-2 py-1">
           <Link
             href="/"
+            onClick={() => closeActiveWs()}
             className="inline-flex min-h-[44px] min-w-[44px] items-center justify-start gap-1 px-2 font-mono text-sm font-bold text-ink-muted hover:text-ink-light"
             aria-label="Back to home"
           >
             ← <span className="text-xs uppercase">Home</span>
           </Link>
-          <span className="display-text pr-2 text-xl tracking-tight text-ink-light">
-            {phaseLabel}
-          </span>
+          <div className="flex items-center gap-2 pr-2">
+            {state.phase !== 'SEARCHING' && (
+              <span
+                className={`rounded-xs border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${
+                  state.mode === 'pvp' && !state.pvpBotTakeover
+                    ? 'border-win-green/50 bg-win-green/15 text-win-green'
+                    : 'border-line-strong bg-surface text-ink-muted'
+                }`}
+              >
+                {state.mode === 'pvp'
+                  ? state.pvpBotTakeover
+                    ? 'BOT TAKEOVER'
+                    : 'LIVE PVP'
+                  : 'BOT'}
+              </span>
+            )}
+            <span className="display-text text-xl tracking-tight text-ink-light">
+              {phaseLabel}
+            </span>
+          </div>
         </div>
         <SideBand side={playerSide} compact />
       </header>
@@ -556,7 +1146,25 @@ export function PlayClient({
         {announcement}
       </div>
 
+      {state.mode === 'pvp' && state.pvpBotTakeover && state.phase !== 'RESULT' && (
+        <div className="mb-3 rounded border border-avengers/50 bg-avengers-deep/70 px-3 py-2 font-mono text-xs font-semibold text-avengers">
+          Rival disconnected — Bot took over for the remaining turns.
+        </div>
+      )}
+
       <main className="flex-1">
+        {state.phase === 'SEARCHING' && (
+          <SearchMatchScreen
+            playerSide={playerSide}
+            rivalSide={state.pvpRivalSide}
+            status={state.searchStatus}
+            searchTimeoutMs={
+              searchTimeoutMsOverride ?? APP_CONFIG.matchmaking.searchTimeoutMs
+            }
+            onCancel={handleCancelSearch}
+          />
+        )}
+
         {state.phase === 'DRAFT' && currentPair && (
           <div className="flex flex-col gap-4">
             <p className="text-sm font-semibold text-ink-muted">
@@ -581,7 +1189,7 @@ export function PlayClient({
                     className={`timer-line h-full w-full ${
                       playerSide === 'avengers' ? 'bg-avengers' : 'bg-doom'
                     }`}
-                    style={{ animationDuration: `${draftPickTimeoutMs}ms` }}
+                    style={{ animationDuration: `${activeDraftTimeoutMs}ms` }}
                   />
                 </div>
               </div>
@@ -615,7 +1223,9 @@ export function PlayClient({
                 className="theater-panel bg-surface-elevated px-3.5 py-2.5 font-mono text-sm font-bold text-ink-light"
                 role="status"
               >
-                {rivalName} is thinking
+                {state.mode === 'pvp' && !state.pvpBotTakeover
+                  ? `${rivalName} is picking`
+                  : `${rivalName} is thinking`}
                 <span className="block-cursor" aria-hidden="true" />
               </div>
             ) : state.lastTaunt ? (
@@ -686,10 +1296,15 @@ export function PlayClient({
             {state.draftRevealing ? (
               <button
                 type="button"
+                disabled={state.pvpWaitingRival}
                 onClick={handleContinueReveal}
-                className={`theater-btn w-full max-w-[420px] px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide ${sideActionBtnClass}`}
+                className={`theater-btn w-full max-w-[420px] px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide ${
+                  state.pvpWaitingRival
+                    ? 'cursor-not-allowed border-line bg-surface-elevated text-ink-muted'
+                    : sideActionBtnClass
+                }`}
               >
-                Continue
+                {state.pvpWaitingRival ? 'Waiting for rival...' : 'Continue'}
               </button>
             ) : (
               currentPicker === 'player' && (
@@ -753,10 +1368,15 @@ export function PlayClient({
 
             <button
               type="button"
-              onClick={() => dispatch({ type: 'START_BATTLE' })}
-              className={`theater-btn w-full max-w-[420px] px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide ${sideActionBtnClass}`}
+              disabled={state.pvpWaitingRival}
+              onClick={handleStartBattle}
+              className={`theater-btn w-full max-w-[420px] px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide ${
+                state.pvpWaitingRival
+                  ? 'cursor-not-allowed border-line bg-surface-elevated text-ink-muted'
+                  : sideActionBtnClass
+              }`}
             >
-              Start battle
+              {state.pvpWaitingRival ? 'Waiting for rival...' : 'Start battle'}
             </button>
           </div>
         )}
@@ -771,6 +1391,32 @@ export function PlayClient({
                 {playerScore} – {botScore}
               </div>
             </div>
+
+            {state.mode === 'pvp' && !state.currentRoundResult && (
+              <div className="sticky top-2 z-20 space-y-1.5 rounded border border-line-strong bg-surface/95 px-3 py-2 backdrop-blur-xs">
+                <div className="flex items-center justify-between font-mono text-[11px] font-bold uppercase tracking-wider text-ink-light">
+                  <span>
+                    {state.pvpWaitingRival
+                      ? 'Card locked — waiting for rival'
+                      : state.pvpRivalLockedIn
+                        ? 'Rival locked in — pick your card'
+                        : 'Play your card before timer ends'}
+                  </span>
+                  <span className="mono-num text-avengers">
+                    {battleSecondsLeft}s
+                  </span>
+                </div>
+                <div className="h-2.5 w-full overflow-hidden rounded-xs border border-line-strong bg-surface-elevated">
+                  <div
+                    key={`battle-timer-${state.roundIndex}`}
+                    className={`timer-line h-full w-full ${
+                      playerSide === 'avengers' ? 'bg-avengers' : 'bg-doom'
+                    }`}
+                    style={{ animationDuration: `${state.pvpBattleTimeoutMs}ms` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {state.currentRoundResult ? (
               <div className="flex flex-col gap-4">
@@ -837,28 +1483,47 @@ export function PlayClient({
 
                 <button
                   type="button"
-                  onClick={() =>
-                    dispatch({ type: 'NEXT_ROUND', mediaRoll: rng() })
-                  }
-                  className={`theater-btn w-full max-w-[420px] px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide ${sideActionBtnClass}`}
+                  disabled={state.pvpWaitingRival}
+                  onClick={handleNextRound}
+                  className={`theater-btn w-full max-w-[420px] px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide ${
+                    state.pvpWaitingRival
+                      ? 'cursor-not-allowed border-line bg-surface-elevated text-ink-muted'
+                      : sideActionBtnClass
+                  }`}
                 >
-                  {state.roundIndex === 3 ? 'See result' : 'Next round'}
+                  {state.pvpWaitingRival
+                    ? 'Waiting for rival...'
+                    : state.roundIndex === 3
+                      ? 'See result'
+                      : 'Next round'}
                 </button>
               </div>
             ) : (
               <div className="flex flex-col gap-4">
                 <div>
                   <h2 className="mb-2 font-mono text-xs font-bold uppercase tracking-wider text-ink-muted">
-                    {rivalName} remaining ({unusedBotCards.length})
+                    {rivalName} remaining (
+                    {state.mode === 'pvp'
+                      ? state.pvpUnusedRivalCount
+                      : unusedBotCards.length}
+                    )
                   </h2>
                   <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-                    {unusedBotCards.map((c) => (
-                      <Card
-                        key={c.id}
-                        variant="back"
-                        backSide={rivalSide}
-                      />
-                    ))}
+                    {Array.from(
+                      {
+                        length:
+                          state.mode === 'pvp'
+                            ? state.pvpUnusedRivalCount
+                            : unusedBotCards.length,
+                      },
+                      (_, idx) => (
+                        <Card
+                          key={`rival-back-${idx}`}
+                          variant="back"
+                          backSide={rivalSide}
+                        />
+                      )
+                    )}
                   </div>
                 </div>
 
@@ -883,12 +1548,17 @@ export function PlayClient({
                       </div>
                       <button
                         type="button"
+                        disabled={state.pvpWaitingRival}
                         onClick={() =>
                           handleResolveBattleRound(unusedPlayerCards[0])
                         }
-                        className={`theater-btn w-full max-w-[420px] px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide ${sideActionBtnClass}`}
+                        className={`theater-btn w-full max-w-[420px] px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide ${
+                          state.pvpWaitingRival
+                            ? 'cursor-not-allowed border-line bg-surface-elevated text-ink-muted'
+                            : sideActionBtnClass
+                        }`}
                       >
-                        Reveal
+                        {state.pvpWaitingRival ? 'Waiting for rival...' : 'Reveal'}
                       </button>
                     </div>
                   ) : (
@@ -905,6 +1575,7 @@ export function PlayClient({
                               state.selectedBattleCardId !== null &&
                               state.selectedBattleCardId !== card.id
                             }
+                            disabled={state.pvpWaitingRival}
                             onClick={() =>
                               dispatch({
                                 type: 'SELECT_BATTLE_CARD',
@@ -916,15 +1587,19 @@ export function PlayClient({
                       </div>
                       <button
                         type="button"
-                        disabled={!state.selectedBattleCardId}
+                        disabled={
+                          !state.selectedBattleCardId || state.pvpWaitingRival
+                        }
                         onClick={() => handleResolveBattleRound()}
                         className={`theater-btn w-full max-w-[420px] px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide ${
-                          state.selectedBattleCardId
+                          state.selectedBattleCardId && !state.pvpWaitingRival
                             ? sideActionBtnClass
                             : 'cursor-not-allowed border-line bg-surface-elevated text-ink-muted'
                         }`}
                       >
-                        Play card
+                        {state.pvpWaitingRival
+                          ? 'Waiting for rival...'
+                          : 'Play card'}
                       </button>
                     </div>
                   )}
@@ -1185,6 +1860,7 @@ export function PlayClient({
               </button>
               <Link
                 href="/"
+                onClick={() => closeActiveWs()}
                 className="theater-btn inline-flex w-full items-center justify-center border-line bg-surface px-4 py-3 font-display text-[22px] font-extrabold uppercase tracking-wide text-ink-muted hover:text-ink-light"
               >
                 Home
