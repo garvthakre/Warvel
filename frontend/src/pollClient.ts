@@ -33,6 +33,20 @@ function buildApiUrl(path: string): string {
   return `${base}${path}`;
 }
 
+export function buildMatchWsUrl(side: Side): string | null {
+  const base = resolveApiBaseUrl();
+  if (!base) return null;
+  try {
+    const parsed = new URL(base);
+    parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    parsed.pathname = '/ws/match';
+    parsed.search = `?side=${encodeURIComponent(side)}`;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchPoll(signal?: AbortSignal): Promise<PollData> {
   const res = await fetch(buildApiUrl('/api/poll'), {
     method: 'GET',
