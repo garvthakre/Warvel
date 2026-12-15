@@ -459,43 +459,55 @@ export function PlayClient({
     Math.ceil(draftPickTimeoutMs / 1000)
   );
   const [battleSecondsLeft, setBattleSecondsLeft] = useState(12);
+  const [wsConnected, setWsConnected] = useState(false);
   const [state, dispatch] = useReducer(matchReducer, undefined, createEmptyState);
-  const startedTrackedRef = useRef(false);
   const completedTrackedRef = useRef(false);
   const selectedDraftIdRef = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const searchCleanupRef = useRef<(() => void) | null>(null);
+  const rngRef = useRef(rng);
+
+  useEffect(() => {
+    rngRef.current = rng;
+  }, [rng]);
 
   useEffect(() => {
     selectedDraftIdRef.current = state.selectedDraftCardId;
   }, [state.selectedDraftCardId]);
 
   const closeActiveWs = useCallback(() => {
+    // Cancel timers & mark settled BEFORE closing the socket so unmount never triggers bot fallback
     if (searchCleanupRef.current) {
       searchCleanupRef.current();
       searchCleanupRef.current = null;
     }
     if (wsRef.current) {
+      const sock = wsRef.current;
+      wsRef.current = null;
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
       try {
-        wsRef.current.close();
+        if (sock.readyState === WebSocket.OPEN) {
+          sock.send(JSON.stringify({ type: 'CANCEL_SEARCH' }));
+        }
+        sock.close();
       } catch {
         // Ignore close errors
       }
-      wsRef.current = null;
     }
+    setWsConnected(false);
   }, []);
 
-  const launchBotMatch = useCallback(
-    (side: Side) => {
-      const { pairs, statOrder } = dealMatch(
-        charactersJson as Character[],
-        rng
-      );
-      dispatch({ type: 'RESET_BOT', pairs, statOrder });
-      trackEvent({ name: 'match_started', props: { side } });
-    },
-    [rng]
-  );
+  const launchBotMatch = useCallback((side: Side) => {
+    const { pairs, statOrder } = dealMatch(
+      charactersJson as Character[],
+      rngRef.current
+    );
+    dispatch({ type: 'RESET_BOT', pairs, statOrder });
+    trackEvent({ name: 'match_started', props: { side } });
+  }, []);
 
   const startMatchmakingOrBot = useCallback(
     (side: Side) => {
@@ -516,22 +528,31 @@ export function PlayClient({
       }
 
       dispatch({ type: 'START_SEARCHING' });
+      setWsConnected(false);
       let settled = false;
       let fallbackBeatTimer: number | undefined;
       let graceTimer: number | undefined;
       const triggerBotFallback = () => {
         if (settled) return;
         settled = true;
+        setWsConnected(false);
         window.clearTimeout(searchTimer);
         if (graceTimer !== undefined) window.clearTimeout(graceTimer);
         if (wsRef.current) {
+          const sock = wsRef.current;
+          wsRef.current = null;
+          sock.onopen = null;
+          sock.onmessage = null;
+          sock.onerror = null;
+          sock.onclose = null;
           try {
-            wsRef.current.send(JSON.stringify({ type: 'CANCEL_SEARCH' }));
-            wsRef.current.close();
+            if (sock.readyState === WebSocket.OPEN) {
+              sock.send(JSON.stringify({ type: 'CANCEL_SEARCH' }));
+            }
+            sock.close();
           } catch {
             // Ignore close errors
           }
-          wsRef.current = null;
         }
         dispatch({ type: 'SET_SEARCH_STATUS', status: 'fallback_bot' });
         setAnnouncement('No online rival found. Starting bot match.');
@@ -555,6 +576,9 @@ export function PlayClient({
 
           ws.onopen = () => {
             if (graceTimer !== undefined) window.clearTimeout(graceTimer);
+            if (!settled) {
+              setWsConnected(true);
+            }
           };
 
           ws.onerror = () => {
@@ -662,7 +686,7 @@ export function PlayClient({
                   type: 'PVP_MATCH_RESULT',
                   matchResult: msg.matchResult as MatchResult,
                   roundResults: (msg.roundResults as RoundResult[]) ?? [],
-                  mediaRoll: rng(),
+                  mediaRoll: rngRef.current(),
                 });
                 return;
               }
@@ -691,32 +715,38 @@ export function PlayClient({
       closeActiveWs,
       fallbackBeatMsOverride,
       launchBotMatch,
-      rng,
       searchTimeoutMsOverride,
       skipMatchmaking,
     ]
   );
 
-  // Redirect to / if no stored/voted side; otherwise start matchmaking search
+  const startMatchRef = useRef(startMatchmakingOrBot);
+  const closeWsRef = useRef(closeActiveWs);
+  const routerRef = useRef(router);
+  useEffect(() => {
+    startMatchRef.current = startMatchmakingOrBot;
+    closeWsRef.current = closeActiveWs;
+    routerRef.current = router;
+  }, [startMatchmakingOrBot, closeActiveWs, router]);
+
+  // Redirect to / if no stored/voted side; otherwise start matchmaking cleanly (StrictMode-safe)
   useEffect(() => {
     if (!mounted) return;
     if (!playerSide) {
-      router.replace('/');
+      routerRef.current.replace('/');
       return;
     }
-    if (!startedTrackedRef.current) {
-      startedTrackedRef.current = true;
-      queueMicrotask(() => {
-        startMatchmakingOrBot(playerSide);
-      });
-    }
-  }, [mounted, playerSide, router, startMatchmakingOrBot]);
-
-  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) {
+        startMatchRef.current(playerSide);
+      }
+    });
     return () => {
-      closeActiveWs();
+      cancelled = true;
+      closeWsRef.current();
     };
-  }, [closeActiveWs]);
+  }, [mounted, playerSide]);
 
   const rivalSide: Side =
     state.mode === 'pvp' && state.pvpRivalSide
@@ -1158,6 +1188,7 @@ export function PlayClient({
             playerSide={playerSide}
             rivalSide={state.pvpRivalSide}
             status={state.searchStatus}
+            wsConnected={wsConnected}
             searchTimeoutMs={
               searchTimeoutMsOverride ?? APP_CONFIG.matchmaking.searchTimeoutMs
             }
