@@ -1,0 +1,224 @@
+@import "tailwindcss";
+
+:root {
+  --surface: #0B0D10;
+  --surface-elevated: #13171D;
+  --surface-card: #181E27;
+  --line: #27303C;
+  --line-strong: #3C4858;
+  --ink-light: #F3F5F8;
+  --ink-muted: #919DAB;
+  --ink-dark: #0B0D10;
+  --avengers: #F58220;
+  --avengers-deep: #241409;
+  --avengers-line: #6B3B16;
+  --doom: #36C968;
+  --doom-deep: #0E1B13;
+  --doom-line: #1F472E;
+  --loss-red: #D13834;
+  --win-green: #22A06B;
+  --panel-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+@theme inline {
+  --color-surface: var(--surface);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-card: var(--surface-card);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink-light: var(--ink-light);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-dark: var(--ink-dark);
+  --color-avengers: var(--avengers);
+  --color-avengers-deep: var(--avengers-deep);
+  --color-avengers-line: var(--avengers-line);
+  --color-doom: var(--doom);
+  --color-doom-deep: var(--doom-deep);
+  --color-doom-line: var(--doom-line);
+  --color-loss-red: var(--loss-red);
+  --color-win-green: var(--win-green);
+  --font-display: var(--font-big-shoulders), "Arial Narrow", "Impact", sans-serif;
+  --font-sans: var(--font-ibm-sans), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-ibm-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-size: 16px;
+    -webkit-text-size-adjust: 100%;
+    color-scheme: dark;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--surface);
+    background-image:
+      linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+    background-size: 28px 28px;
+    color: var(--ink-light);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.45;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--avengers);
+    outline-offset: 2px;
+  }
+}
+
+.display-text {
+  font-family: var(--font-display);
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: -0.02em;
+  line-height: 0.94;
+}
+
+.mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.theater-panel {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  box-shadow: var(--panel-shadow);
+}
+
+.theater-btn {
+  min-height: 44px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  transition: transform 100ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out, opacity 120ms ease-out;
+}
+
+.theater-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Blinking block cursor for waiting states (no spinners) */
+.block-cursor {
+  display: inline-block;
+  width: 0.6em;
+  height: 0.95em;
+  background-color: currentColor;
+  vertical-align: -0.12em;
+  margin-left: 4px;
+  animation: cursor-blink 800ms steps(2, start) infinite;
+}
+
+@keyframes cursor-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+/* Motion (CSS only) */
+.card-flip-in {
+  animation: card-flip-reveal 350ms ease-out both;
+}
+
+@keyframes card-flip-reveal {
+  from {
+    transform: perspective(700px) rotateY(90deg);
+    opacity: 0.35;
+  }
+  to {
+    transform: perspective(700px) rotateY(0deg);
+    opacity: 1;
+  }
+}
+
+.card-slide-tray {
+  animation: card-slide-to-tray 250ms ease-out both;
+}
+
+@keyframes card-slide-to-tray {
+  from {
+    transform: translateY(0);
+    opacity: 1;
+  }
+  to {
+    transform: translateY(16px);
+    opacity: 0.85;
+  }
+}
+
+.loss-shake {
+  animation: result-loss-shake 200ms ease-out 1;
+}
+
+@keyframes result-loss-shake {
+  0% {
+    transform: translateX(0);
+  }
+  25% {
+    transform: translateX(-6px);
+  }
+  50% {
+    transform: translateX(6px);
+  }
+  75% {
+    transform: translateX(-4px);
+  }
+  100% {
+    transform: translateX(0);
+  }
+}
+
+.poll-fill {
+  transition: width 400ms ease-out;
+}
+
+.territory-split {
+  transition: width 600ms cubic-bezier(0.22, 1, 0.36, 1),
+    left 600ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Right-to-left draining timer bar (anchored on left so right edge sweeps left) */
+.timer-line {
+  transform-origin: left center;
+  animation-name: timer-drain-rtl;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+@keyframes timer-drain-rtl {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .theater-btn,
+  .poll-fill {
+    transition: none;
+  }
+  .block-cursor {
+    animation: none;
+  }
+  .card-flip-in,
+  .card-slide-tray,
+  .loss-shake {
+    animation: reduced-fade 150ms ease-out both;
+  }
+}
+
+@keyframes reduced-fade {
+  from {
+    opacity: 0.6;
+  }
+  to {
+    opacity: 1;
+  }
+}
