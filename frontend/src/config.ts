@@ -25,7 +25,7 @@ export const APP_CONFIG = {
   /** Online matchmaking timings (short-session 9s search window + bot fallback) */
   matchmaking: {
     searchTimeoutMs: 9_000,
-    wsConnectGraceMs: 2_500,
+    wsConnectGraceMs: 8_000,
     foundBeatMs: 900,
     fallbackBeatMs: 750,
   },
