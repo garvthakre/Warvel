@@ -11,6 +11,7 @@ interface SearchMatchScreenProps {
   playerSide: Side;
   rivalSide: Side | null;
   status: SearchStatus;
+  wsConnected?: boolean;
   searchTimeoutMs: number;
   onCancel: () => void;
 }
@@ -19,6 +20,7 @@ export function SearchMatchScreen({
   playerSide,
   rivalSide,
   status,
+  wsConnected = false,
   searchTimeoutMs,
   onCancel,
 }: SearchMatchScreenProps) {
@@ -188,7 +190,9 @@ export function SearchMatchScreen({
             </span>
             <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-ink-muted">
               {status === 'searching'
-                ? 'Looking online'
+                ? wsConnected
+                  ? 'Queue active'
+                  : 'Connecting...'
                 : status === 'found'
                   ? 'Matched'
                   : 'Taking over'}
