@@ -22,6 +22,13 @@ export const APP_CONFIG = {
     thinkingMinMs: 900,
     thinkingMaxMs: 1400,
   },
+  /** Online matchmaking timings (short-session 9s search window + bot fallback) */
+  matchmaking: {
+    searchTimeoutMs: 9_000,
+    wsConnectGraceMs: 2_500,
+    foundBeatMs: 900,
+    fallbackBeatMs: 750,
+  },
   /** Poll thresholds and intervals */
   poll: {
     minVotesForPercentages: 1,
