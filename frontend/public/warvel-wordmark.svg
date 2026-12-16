@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
+  <title id="title">Warvel</title>
+  <desc id="desc">The Warvel cinematic wordmark with a split faction emblem.</desc>
+  <g transform="translate(18 22)">
+    <path d="M138 0L276 78V218L138 296L0 218V78Z" fill="#13171D" stroke="#F3F5F8" stroke-width="12"/>
+    <path d="M138 0L276 78" fill="none" stroke="#36C968" stroke-width="12"/>
+    <path d="M138 0L0 78" fill="none" stroke="#F58220" stroke-width="12"/>
+    <path d="M138 296V0" stroke="#F3F5F8" stroke-opacity=".55" stroke-width="5"/>
+    <path d="M30 92L88 238L138 143L188 238L246 92" fill="none" stroke="#F3F5F8" stroke-width="24" stroke-linecap="square" stroke-linejoin="miter"/>
+    <path d="M30 92L88 238" stroke="#F58220" stroke-width="24"/>
+    <path d="M188 238L246 92" stroke="#36C968" stroke-width="24"/>
+  </g>
+  <text x="330" y="248" fill="#F3F5F8" font-family="Impact,'Arial Black','Arial Narrow',sans-serif" font-size="230" font-weight="900" letter-spacing="-12">WARVEL</text>
+  <rect x="334" y="278" width="795" height="8" fill="#27303C"/>
+  <rect x="334" y="278" width="398" height="8" fill="#F58220"/>
+  <rect x="732" y="278" width="397" height="8" fill="#36C968"/>
+</svg>
