@@ -208,9 +208,22 @@ export function LandingClient({
       );
       trackEvent({ name: 'vote_committed', props: { side: playSide } });
       if (!pollOverride) {
-        void submitVote(playSide).catch(() => {
-          // Non-blocking: offline poll failures must not block gameplay
-        });
+        void submitVote(playSide)
+          .then((data) => {
+            console.info('[warvel:poll] Vote stored successfully', {
+              side: playSide,
+              avengers: data.avengers,
+              doom: data.doom,
+            });
+          })
+          .catch((error: unknown) => {
+            // Non-blocking: a poll failure must not block gameplay, but it must
+            // be visible in DevTools while diagnosing production failures.
+            console.error('[warvel:poll] Vote was not stored', {
+              side: playSide,
+              error,
+            });
+          });
       }
     }
 
