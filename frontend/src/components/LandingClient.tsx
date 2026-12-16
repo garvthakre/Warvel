@@ -133,25 +133,37 @@ export function LandingClient({
     trackEvent({ name: 'landing_view' });
   }, []);
 
-  // Poll fetch on load + every 15s while tab is visible
+  // Poll fetch on load (wakes sleeping backend) + fast cold-start retries + 15s refresh while visible
   useEffect(() => {
     if (pollOverride) {
       return;
     }
 
     let cancelled = false;
+    let wakeRetryId: number | undefined;
+    let wakeAttempts = 0;
+    const maxWakeRetries = 18; // ~45s total wake-up window for sleeping free-tier instances
 
     const loadPoll = async () => {
       try {
         const data = await fetchPoll();
         if (!cancelled) {
+          wakeAttempts = 0;
           setPollData(data);
           setPollStatus('ready');
         }
       } catch {
         if (!cancelled) {
           setPollStatus('offline');
-          setPollData(null);
+          setPollData((prev) => prev ?? null);
+          if (wakeAttempts < maxWakeRetries) {
+            wakeAttempts += 1;
+            wakeRetryId = window.setTimeout(() => {
+              if (!cancelled && document.visibilityState === 'visible') {
+                void loadPoll();
+              }
+            }, 2_500);
+          }
         }
       }
     };
@@ -166,6 +178,7 @@ export function LandingClient({
 
     return () => {
       cancelled = true;
+      if (wakeRetryId !== undefined) window.clearTimeout(wakeRetryId);
       window.clearInterval(intervalId);
     };
   }, [pollOverride]);
