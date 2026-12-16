@@ -36,6 +36,8 @@ class MatchConfig:
     match_intro_seconds: float = 0.8
     bot_think_seconds: float = 0.7
     room_ttl_seconds: float = 180.0
+    search_timeout_seconds: float = 15.0
+    queue_ping_seconds: float = 4.0
     max_queue: int = 200
     max_rooms: int = 200
 
@@ -555,6 +557,17 @@ class QueueTicket:
     side: Side
     ws: WebSocket
     enqueued_at: float
+    last_seen: float = field(default_factory=time.monotonic)
+    timeout_task: asyncio.Task[None] | None = None
+    ping_task: asyncio.Task[None] | None = None
+
+    def cancel_tasks(self) -> None:
+        current = asyncio.current_task()
+        for task in (self.timeout_task, self.ping_task):
+            if task and task is not current and not task.done():
+                task.cancel()
+        self.timeout_task = None
+        self.ping_task = None
 
 
 class MatchmakingManager:
@@ -570,6 +583,12 @@ class MatchmakingManager:
         self.ws_to_room: dict[int, tuple[MatchRoom, int]] = {}
         self.queue_lock = asyncio.Lock()
 
+    def queue_depth(self) -> int:
+        return len(self.queue)
+
+    def active_room_count(self) -> int:
+        return len(self.rooms)
+
     def _cleanup_room(self, room_id: str) -> None:
         room = self.rooms.pop(room_id, None)
         if not room:
@@ -578,16 +597,83 @@ class MatchmakingManager:
             if mapped_room.room_id == room_id:
                 self.ws_to_room.pop(key, None)
 
+    def _prune_dead_tickets_locked(self) -> None:
+        now = time.monotonic()
+        stale_limit = max(self.config.queue_ping_seconds * 3.5, 10.0)
+        alive: list[QueueTicket] = []
+        for ticket in self.queue:
+            is_connected = ticket.ws.client_state == WebSocketState.CONNECTED
+            is_stale = (now - ticket.last_seen) > stale_limit
+            if is_connected and not is_stale:
+                alive.append(ticket)
+            else:
+                ticket.cancel_tasks()
+        self.queue = alive
+
+    async def _expire_ticket(self, ticket: QueueTicket) -> None:
+        try:
+            await asyncio.sleep(self.config.search_timeout_seconds)
+        except asyncio.CancelledError:
+            return
+
+        removed = False
+        async with self.queue_lock:
+            remaining: list[QueueTicket] = []
+            for item in self.queue:
+                if item.ws is ticket.ws:
+                    removed = True
+                    item.cancel_tasks()
+                else:
+                    remaining.append(item)
+            self.queue = remaining
+
+        if removed and ticket.ws.client_state == WebSocketState.CONNECTED:
+            try:
+                await ticket.ws.send_json(
+                    {
+                        "type": "BOT_FALLBACK",
+                        "reason": "queue_timeout",
+                    }
+                )
+                await ticket.ws.close(code=1000)
+            except Exception:
+                pass
+
+    async def _ping_ticket_loop(self, ticket: QueueTicket) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self.config.queue_ping_seconds)
+                async with self.queue_lock:
+                    still_queued = any(item.ws is ticket.ws for item in self.queue)
+                    depth = len(self.queue)
+                if not still_queued or ticket.ws.client_state != WebSocketState.CONNECTED:
+                    return
+                try:
+                    await ticket.ws.send_json({"type": "PING", "queueDepth": depth})
+                except Exception:
+                    await self.remove_ticket(ticket.ws)
+                    return
+        except asyncio.CancelledError:
+            pass
+
+    def _start_ticket_tasks(self, ticket: QueueTicket) -> None:
+        if self.config.search_timeout_seconds > 0:
+            ticket.timeout_task = asyncio.create_task(self._expire_ticket(ticket))
+        if self.config.queue_ping_seconds > 0:
+            ticket.ping_task = asyncio.create_task(self._ping_ticket_loop(ticket))
+
     async def enqueue_or_match(
         self, ws: WebSocket, side: Side
     ) -> tuple[QueueTicket | None, MatchRoom | None]:
         async with self.queue_lock:
+            self._prune_dead_tickets_locked()
             if len(self.rooms) >= self.config.max_rooms or len(self.queue) >= self.config.max_queue:
                 return None, None
 
             # Pop first live waiting player regardless of side (instant FIFO match)
             while self.queue:
                 peer = self.queue.pop(0)
+                peer.cancel_tasks()
                 if peer.ws.client_state != WebSocketState.CONNECTED:
                     continue
 
@@ -614,11 +700,24 @@ class MatchmakingManager:
                 enqueued_at=time.monotonic(),
             )
             self.queue.append(ticket)
+            self._start_ticket_tasks(ticket)
             return ticket, None
+
+    async def touch_ticket(self, ws: WebSocket) -> None:
+        async with self.queue_lock:
+            for item in self.queue:
+                if item.ws is ws:
+                    item.last_seen = time.monotonic()
 
     async def remove_ticket(self, ws: WebSocket) -> None:
         async with self.queue_lock:
-            self.queue = [t for t in self.queue if t.ws is not ws]
+            remaining: list[QueueTicket] = []
+            for ticket in self.queue:
+                if ticket.ws is ws:
+                    ticket.cancel_tasks()
+                else:
+                    remaining.append(ticket)
+            self.queue = remaining
 
     def get_room_for_ws(self, ws: WebSocket) -> tuple[MatchRoom, int] | None:
         return self.ws_to_room.get(id(ws))
