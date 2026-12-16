@@ -71,7 +71,7 @@ interface MatchState {
 }
 
 type MatchAction =
-  | { type: 'START_SEARCHING' }
+  | { type: 'START_SEARCHING'; status?: SearchStatus }
   | { type: 'SET_SEARCH_STATUS'; status: SearchStatus; rivalSide?: Side | null }
   | { type: 'RESET_BOT'; pairs: DraftPair[]; statOrder: StatKey[] }
   | { type: 'PVP_MATCH_FOUND'; rivalSide: Side; statOrder: StatKey[] }
@@ -124,7 +124,7 @@ function createEmptyState(): MatchState {
   return {
     mode: 'bot',
     phase: 'SEARCHING',
-    searchStatus: 'searching',
+    searchStatus: 'connecting',
     pvpRivalSide: null,
     pvpPicker: 'you',
     pvpDraftTimeoutMs: 10_000,
@@ -175,7 +175,7 @@ function matchReducer(state: MatchState, action: MatchAction): MatchState {
       return {
         ...createEmptyState(),
         phase: 'SEARCHING',
-        searchStatus: 'searching',
+        searchStatus: action.status ?? 'connecting',
       };
     case 'SET_SEARCH_STATUS':
       return {
@@ -424,6 +424,7 @@ interface PlayClientProps {
   slideMsOverride?: number;
   draftPickTimeoutMs?: number;
   draftRevealMs?: number;
+  connectTimeoutMsOverride?: number;
   searchTimeoutMsOverride?: number;
   fallbackBeatMsOverride?: number;
   skipMatchmaking?: boolean;
@@ -441,6 +442,7 @@ export function PlayClient({
   slideMsOverride,
   draftPickTimeoutMs = DEFAULT_DRAFT_PICK_TIMEOUT_MS,
   draftRevealMs,
+  connectTimeoutMsOverride,
   searchTimeoutMsOverride,
   fallbackBeatMsOverride,
   skipMatchmaking = false,
@@ -460,6 +462,12 @@ export function PlayClient({
   );
   const [battleSecondsLeft, setBattleSecondsLeft] = useState(12);
   const [wsConnected, setWsConnected] = useState(false);
+  const [activeSearchMs, setActiveSearchMs] = useState<number>(
+    searchTimeoutMsOverride ?? APP_CONFIG.matchmaking.searchTimeoutMs
+  );
+  const [searchQueueDepth, setSearchQueueDepth] = useState<number | null>(null);
+  const [searchWorkerPid, setSearchWorkerPid] = useState<number | null>(null);
+  const [searchFallbackReason, setSearchFallbackReason] = useState<string | null>(null);
   const [state, dispatch] = useReducer(matchReducer, undefined, createEmptyState);
   const completedTrackedRef = useRef(false);
   const selectedDraftIdRef = useRef<string | null>(null);
@@ -515,6 +523,8 @@ export function PlayClient({
       const wsUrl = buildMatchWsUrl(side);
       const searchWindowMs =
         searchTimeoutMsOverride ?? APP_CONFIG.matchmaking.searchTimeoutMs;
+      const connectWindowMs =
+        connectTimeoutMsOverride ?? APP_CONFIG.matchmaking.connectTimeoutMs;
       const fallbackBeatMs =
         fallbackBeatMsOverride ?? APP_CONFIG.matchmaking.fallbackBeatMs;
 
@@ -527,17 +537,41 @@ export function PlayClient({
         return;
       }
 
-      dispatch({ type: 'START_SEARCHING' });
+      setActiveSearchMs(searchWindowMs);
+      setSearchQueueDepth(null);
+      setSearchWorkerPid(null);
+      setSearchFallbackReason(null);
       setWsConnected(false);
+
       let settled = false;
+      let inMatch = false;
+      let currentSearchMs = searchWindowMs;
       let fallbackBeatTimer: number | undefined;
-      let graceTimer: number | undefined;
-      const triggerBotFallback = () => {
-        if (settled) return;
-        settled = true;
-        setWsConnected(false);
-        window.clearTimeout(searchTimer);
-        if (graceTimer !== undefined) window.clearTimeout(graceTimer);
+      let connectDeadlineTimer: number | undefined;
+      let retryTimer: number | undefined;
+      let searchSafetyTimer: number | undefined;
+      let pingInterval: number | undefined;
+
+      const clearQueueTimers = () => {
+        if (connectDeadlineTimer !== undefined) {
+          window.clearTimeout(connectDeadlineTimer);
+          connectDeadlineTimer = undefined;
+        }
+        if (retryTimer !== undefined) {
+          window.clearTimeout(retryTimer);
+          retryTimer = undefined;
+        }
+        if (searchSafetyTimer !== undefined) {
+          window.clearTimeout(searchSafetyTimer);
+          searchSafetyTimer = undefined;
+        }
+        if (pingInterval !== undefined) {
+          window.clearInterval(pingInterval);
+          pingInterval = undefined;
+        }
+      };
+
+      const closeSocketCleanly = (sendCancel: boolean) => {
         if (wsRef.current) {
           const sock = wsRef.current;
           wsRef.current = null;
@@ -546,51 +580,116 @@ export function PlayClient({
           sock.onerror = null;
           sock.onclose = null;
           try {
-            if (sock.readyState === WebSocket.OPEN) {
+            if (sendCancel && sock.readyState === WebSocket.OPEN) {
               sock.send(JSON.stringify({ type: 'CANCEL_SEARCH' }));
             }
-            sock.close();
+            if (sock.readyState === WebSocket.OPEN) {
+              sock.close();
+            }
           } catch {
             // Ignore close errors
           }
         }
+      };
+
+      const triggerBotFallback = (reason: string) => {
+        if (settled) return;
+        settled = true;
+        setWsConnected(false);
+        setSearchFallbackReason(reason);
+        clearQueueTimers();
+        closeSocketCleanly(true);
         dispatch({ type: 'SET_SEARCH_STATUS', status: 'fallback_bot' });
-        setAnnouncement('No online rival found. Starting bot match.');
+        setAnnouncement(`No online rival found (${reason}). Starting bot match.`);
         fallbackBeatTimer = window.setTimeout(() => {
           launchBotMatch(side);
         }, Math.max(fallbackBeatMs, 20));
       };
 
-      const searchTimer = window.setTimeout(triggerBotFallback, searchWindowMs);
+      // Offline test path when no backend URL is set but searchTimeoutMsOverride is provided
+      if (!wsUrl || typeof WebSocket === 'undefined') {
+        dispatch({ type: 'START_SEARCHING', status: 'searching' });
+        searchSafetyTimer = window.setTimeout(() => {
+          triggerBotFallback('No backend URL configured');
+        }, searchWindowMs);
+        searchCleanupRef.current = () => {
+          settled = true;
+          clearQueueTimers();
+          if (fallbackBeatTimer !== undefined) window.clearTimeout(fallbackBeatTimer);
+        };
+        return;
+      }
 
-      if (wsUrl && typeof WebSocket !== 'undefined') {
+      dispatch({ type: 'START_SEARCHING', status: 'connecting' });
+      const connectDeadlineAt = Date.now() + connectWindowMs;
+      connectDeadlineTimer = window.setTimeout(() => {
+        if (!settled) {
+          triggerBotFallback('Server wake-up timed out');
+        }
+      }, connectWindowMs);
+
+      const connectSocket = () => {
+        if (settled) return;
+        let opened = false;
+        let retriedThisAttempt = false;
+
+        const handlePreOpenDropOrClose = (reason: string) => {
+          if (settled || inMatch || retriedThisAttempt) return;
+          retriedThisAttempt = true;
+          setWsConnected(false);
+          if (pingInterval !== undefined) {
+            window.clearInterval(pingInterval);
+            pingInterval = undefined;
+          }
+          closeSocketCleanly(false);
+
+          if (!opened && Date.now() + 250 < connectDeadlineAt) {
+            retryTimer = window.setTimeout(
+              connectSocket,
+              APP_CONFIG.matchmaking.connectRetryMs
+            );
+            return;
+          }
+          triggerBotFallback(opened ? reason : 'Server unreachable');
+        };
+
         try {
           const ws = new WebSocket(wsUrl);
           wsRef.current = ws;
 
-          graceTimer = window.setTimeout(() => {
-            if (!settled && ws.readyState !== WebSocket.OPEN) {
-              triggerBotFallback();
-            }
-          }, Math.min(searchWindowMs, APP_CONFIG.matchmaking.wsConnectGraceMs));
-
           ws.onopen = () => {
-            if (graceTimer !== undefined) window.clearTimeout(graceTimer);
-            if (!settled) {
-              setWsConnected(true);
+            opened = true;
+            if (connectDeadlineTimer !== undefined) {
+              window.clearTimeout(connectDeadlineTimer);
+              connectDeadlineTimer = undefined;
             }
+            if (retryTimer !== undefined) {
+              window.clearTimeout(retryTimer);
+              retryTimer = undefined;
+            }
+            if (settled) return;
+            setWsConnected(true);
+            pingInterval = window.setInterval(() => {
+              if (
+                !settled &&
+                !inMatch &&
+                ws.readyState === WebSocket.OPEN
+              ) {
+                try {
+                  ws.send(JSON.stringify({ type: 'PING' }));
+                } catch {
+                  // Ignore send failures; onclose handles fallback
+                }
+              }
+            }, APP_CONFIG.matchmaking.wsPingIntervalMs);
           };
 
           ws.onerror = () => {
-            if (!settled) {
-              triggerBotFallback();
-            }
+            handlePreOpenDropOrClose('Connection error');
           };
 
           ws.onclose = () => {
-            if (!settled) {
-              triggerBotFallback();
-            }
+            handlePreOpenDropOrClose('Connection closed');
           };
 
           ws.onmessage = (event) => {
@@ -598,10 +697,66 @@ export function PlayClient({
               const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
               const type = String(msg.type ?? '');
 
+              if (type === 'PING') {
+                if (typeof msg.queueDepth === 'number') {
+                  setSearchQueueDepth(msg.queueDepth);
+                }
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({ type: 'PONG' }));
+                }
+                return;
+              }
+
+              if (type === 'PONG') {
+                if (typeof msg.queueDepth === 'number') {
+                  setSearchQueueDepth(msg.queueDepth);
+                }
+                return;
+              }
+
+              if (type === 'SEARCHING') {
+                const serverMs = Number(msg.queueTimeoutMs ?? 0);
+                const resolvedMs =
+                  searchTimeoutMsOverride ??
+                  (serverMs > 0 ? serverMs : APP_CONFIG.matchmaking.searchTimeoutMs);
+                currentSearchMs = resolvedMs;
+                setActiveSearchMs(resolvedMs);
+                if (typeof msg.queueDepth === 'number') {
+                  setSearchQueueDepth(msg.queueDepth);
+                }
+                if (typeof msg.workerPid === 'number') {
+                  setSearchWorkerPid(msg.workerPid);
+                }
+                dispatch({ type: 'SET_SEARCH_STATUS', status: 'searching' });
+
+                if (searchSafetyTimer === undefined) {
+                  const safetyDelay =
+                    searchTimeoutMsOverride !== undefined
+                      ? resolvedMs
+                      : resolvedMs + 4_000;
+                  searchSafetyTimer = window.setTimeout(() => {
+                    triggerBotFallback(
+                      `No rival joined in ${Math.max(1, Math.round(resolvedMs / 1000))}s`
+                    );
+                  }, safetyDelay);
+                }
+                return;
+              }
+
+              if (type === 'BOT_FALLBACK') {
+                const secs = Math.max(1, Math.round(currentSearchMs / 1000));
+                triggerBotFallback(
+                  msg.reason === 'queue_timeout'
+                    ? `No rival joined in ${secs}s`
+                    : 'No rival online'
+                );
+                return;
+              }
+
               if (type === 'MATCH_FOUND') {
                 settled = true;
-                if (searchTimer !== undefined) window.clearTimeout(searchTimer);
-                if (graceTimer !== undefined) window.clearTimeout(graceTimer);
+                inMatch = true;
+                clearQueueTimers();
                 const rSide = (msg.rivalSide as Side) ?? getRivalSide(side);
                 setAnnouncement('Online rival found.');
                 trackEvent({ name: 'match_started', props: { side } });
@@ -614,7 +769,7 @@ export function PlayClient({
               }
 
               if (type === 'QUEUE_FULL') {
-                triggerBotFallback();
+                triggerBotFallback('Queue full');
                 return;
               }
 
@@ -700,19 +855,21 @@ export function PlayClient({
             }
           };
         } catch {
-          triggerBotFallback();
+          handlePreOpenDropOrClose('Connection error');
         }
-      }
+      };
+
+      connectSocket();
 
       searchCleanupRef.current = () => {
         settled = true;
-        if (searchTimer !== undefined) window.clearTimeout(searchTimer);
-        if (graceTimer !== undefined) window.clearTimeout(graceTimer);
+        clearQueueTimers();
         if (fallbackBeatTimer !== undefined) window.clearTimeout(fallbackBeatTimer);
       };
     },
     [
       closeActiveWs,
+      connectTimeoutMsOverride,
       fallbackBeatMsOverride,
       launchBotMatch,
       searchTimeoutMsOverride,
@@ -985,6 +1142,12 @@ export function PlayClient({
     router.replace('/');
   };
 
+  const handlePlayBotNow = () => {
+    closeActiveWs();
+    setAnnouncement('Starting bot match.');
+    launchBotMatch(playerSide);
+  };
+
   const handleLockInDraft = () => {
     if (!state.selectedDraftCardId || state.draftRevealing) return;
     const chosenId = state.selectedDraftCardId;
@@ -1189,9 +1352,11 @@ export function PlayClient({
             rivalSide={state.pvpRivalSide}
             status={state.searchStatus}
             wsConnected={wsConnected}
-            searchTimeoutMs={
-              searchTimeoutMsOverride ?? APP_CONFIG.matchmaking.searchTimeoutMs
-            }
+            searchTimeoutMs={activeSearchMs}
+            queueDepth={searchQueueDepth}
+            workerPid={searchWorkerPid}
+            fallbackReason={searchFallbackReason}
+            onPlayBotNow={handlePlayBotNow}
             onCancel={handleCancelSearch}
           />
         )}
