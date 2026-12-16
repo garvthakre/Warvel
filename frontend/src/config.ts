@@ -22,10 +22,12 @@ export const APP_CONFIG = {
     thinkingMinMs: 900,
     thinkingMaxMs: 1400,
   },
-  /** Online matchmaking timings (short-session 9s search window + bot fallback) */
+  /** Online matchmaking timings (separate server wake-up vs 15s active queue + bot fallback) */
   matchmaking: {
-    searchTimeoutMs: 9_000,
-    wsConnectGraceMs: 8_000,
+    connectTimeoutMs: 35_000,
+    connectRetryMs: 2_000,
+    searchTimeoutMs: 15_000,
+    wsPingIntervalMs: 4_000,
     foundBeatMs: 900,
     fallbackBeatMs: 750,
   },
