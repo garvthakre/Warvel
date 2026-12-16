@@ -286,24 +286,31 @@ describe('PlayClient full match flow', () => {
     try {
       render(
         <StrictMode>
-          <PlayClient searchTimeoutMsOverride={9000} />
+          <PlayClient connectTimeoutMsOverride={35_000} />
         </StrictMode>
       );
       await act(async () => {
         await Promise.resolve();
       });
 
-      expect(screen.getByText('Searching for rival')).toBeTruthy();
+      expect(screen.getByText('Connecting to arena')).toBeTruthy();
       expect(latestSocket).not.toBeNull();
 
       await act(async () => {
         latestSocket?.onopen?.();
         latestSocket?.onmessage?.({
-          data: JSON.stringify({ type: 'SEARCHING' }),
+          data: JSON.stringify({
+            type: 'SEARCHING',
+            queueTimeoutMs: 15_000,
+            queueDepth: 1,
+            workerPid: 42,
+          }),
         });
       });
 
-      expect(screen.getByText('Queue active')).toBeTruthy();
+      expect(screen.getByText('Searching for rival')).toBeTruthy();
+      expect(screen.getByText('Queue active · #42')).toBeTruthy();
+      expect(screen.getByText('15s')).toBeTruthy();
 
       await act(async () => {
         latestSocket?.onmessage?.({
