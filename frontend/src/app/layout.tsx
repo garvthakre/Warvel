@@ -48,6 +48,10 @@ export const metadata: Metadata = {
   title: 'Warvel',
   description:
     'Pick a side, draft four cards, and beat the bot in four stat rounds.',
+  icons: {
+    icon: '/warvel-logo.svg',
+    apple: '/warvel-logo.svg',
+  },
   openGraph: {
     type: 'website',
     title: 'Warvel — Pick a side. Beat the bot.',
