@@ -55,7 +55,7 @@ export function PollBar({ status, data, votedSide }: PollBarProps) {
           )}
         </span>
 
-        <span className="hidden font-mono text-[10px] font-semibold uppercase tracking-widest text-ink-muted sm:inline">
+        <span className="font-mono text-[9px] font-semibold uppercase tracking-wider text-ink-muted sm:text-[10px] sm:tracking-widest">
           {isLoading
             ? 'SYNCING'
             : isOffline
