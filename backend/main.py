@@ -103,14 +103,20 @@ def create_app(
     @app.get("/health")
     async def health() -> JSONResponse:
         redis = get_redis()
+        diag = {
+            "wsEnabled": True,
+            "workerPid": os.getpid(),
+            "queueDepth": matchmaker.queue_depth(),
+            "activeRooms": matchmaker.active_room_count(),
+        }
         if redis is None:
             return JSONResponse(
                 status_code=503,
-                content={"ok": False, "redisConfigured": False},
+                content={"ok": False, "redisConfigured": False, **diag},
             )
         return JSONResponse(
             status_code=200,
-            content={"ok": True, "redisConfigured": True},
+            content={"ok": True, "redisConfigured": True, **diag},
         )
 
     @app.get("/api/poll")
@@ -224,14 +230,32 @@ def create_app(
             return
 
         if ticket is not None:
-            await websocket.send_json({"type": "SEARCHING"})
+            await websocket.send_json(
+                {
+                    "type": "SEARCHING",
+                    "ticketId": ticket.ticket_id,
+                    "queueTimeoutMs": int(matchmaker.config.search_timeout_seconds * 1000),
+                    "queueDepth": matchmaker.queue_depth(),
+                    "workerPid": os.getpid(),
+                }
+            )
 
         try:
             while True:
                 data = await websocket.receive_json()
                 if not isinstance(data, dict):
                     continue
-                if data.get("type") == "CANCEL_SEARCH":
+                msg_type = data.get("type")
+                if msg_type == "PING":
+                    await matchmaker.touch_ticket(websocket)
+                    await websocket.send_json(
+                        {"type": "PONG", "queueDepth": matchmaker.queue_depth()}
+                    )
+                    continue
+                if msg_type == "PONG":
+                    await matchmaker.touch_ticket(websocket)
+                    continue
+                if msg_type == "CANCEL_SEARCH":
                     await matchmaker.remove_ticket(websocket)
                     await websocket.close(code=1000)
                     return
