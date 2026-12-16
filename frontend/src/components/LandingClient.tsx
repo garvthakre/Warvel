@@ -305,8 +305,16 @@ export function LandingClient({
       {/* Foreground Content */}
       <div className="relative z-10 mx-auto flex min-h-dvh w-full max-w-[960px] flex-col justify-between px-4 pb-6 pt-4">
         <header className="flex items-baseline justify-between gap-3 border-b border-line/80 pb-3">
-          <span className="display-text text-2xl leading-none text-ink-light md:text-[28px]">
-            {APP_CONFIG.productName}
+          <span className="flex items-center gap-2">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/warvel-logo.svg"
+              alt=""
+              className="h-9 w-9 md:h-10 md:w-10"
+            />
+            <span className="display-text text-2xl leading-none text-ink-light md:text-[28px]">
+              {APP_CONFIG.productName}
+            </span>
           </span>
           <Countdown now={nowOverride} />
         </header>
