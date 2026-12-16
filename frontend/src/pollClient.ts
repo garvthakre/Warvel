@@ -33,6 +33,15 @@ function buildApiUrl(path: string): string {
   return `${base}${path}`;
 }
 
+function logPollDiagnostic(
+  event: string,
+  details: Record<string, unknown>
+): void {
+  // These logs intentionally contain only public endpoint/status data. They are
+  // useful in a player's browser DevTools when a cross-origin request fails.
+  console.info(`[warvel:poll] ${event}`, details);
+}
+
 export function buildMatchWsUrl(side: Side): string | null {
   const base = resolveApiBaseUrl();
   if (!base) return null;
@@ -48,11 +57,22 @@ export function buildMatchWsUrl(side: Side): string | null {
 }
 
 export async function fetchPoll(signal?: AbortSignal): Promise<PollData> {
-  const res = await fetch(buildApiUrl('/api/poll'), {
-    method: 'GET',
-    signal,
-    headers: { Accept: 'application/json' },
-  });
+  const url = buildApiUrl('/api/poll');
+  logPollDiagnostic('GET starting', { url });
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'GET',
+      signal,
+      headers: { Accept: 'application/json' },
+    });
+  } catch (error) {
+    console.error('[warvel:poll] GET network failure', { url, error });
+    throw error;
+  }
+
+  logPollDiagnostic('GET response', { url, status: res.status, ok: res.ok });
   if (!res.ok) {
     throw new Error(`Poll request failed with ${res.status}`);
   }
@@ -71,14 +91,34 @@ export async function fetchPoll(signal?: AbortSignal): Promise<PollData> {
 }
 
 export async function submitVote(side: Side): Promise<PollData> {
-  const res = await fetch(buildApiUrl('/api/vote'), {
-    method: 'POST',
-    keepalive: true,
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({ side }),
+  const url = buildApiUrl('/api/vote');
+  logPollDiagnostic('POST vote starting', { url, side });
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      keepalive: true,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ side }),
+    });
+  } catch (error) {
+    console.error('[warvel:poll] POST vote network failure', {
+      url,
+      side,
+      error,
+    });
+    throw error;
+  }
+
+  logPollDiagnostic('POST vote response', {
+    url,
+    side,
+    status: res.status,
+    ok: res.ok,
   });
   if (!res.ok) {
     throw new Error(`Vote request failed with ${res.status}`);
