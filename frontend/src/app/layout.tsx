@@ -47,16 +47,16 @@ export const metadata: Metadata = {
   metadataBase: resolveMetadataBase(),
   title: 'Warvel',
   description:
-    'Pick a side, draft four cards, and beat the bot in four stat rounds.',
+    'Pick a side, draft four cards, and battle a live rival—or the bot—in four stat rounds.',
   icons: {
     icon: '/warvel-logo.svg',
     apple: '/warvel-logo.svg',
   },
   openGraph: {
     type: 'website',
-    title: 'Warvel — Pick a side. Beat the bot.',
+    title: 'Warvel — Pick a side. Find a rival.',
     description:
-      'Team Avengers vs Team Doom. Draft four cards and play four stat rounds.',
+      'Team Avengers vs Team Doom. Draft four cards and battle a live rival—or the bot—in four stat rounds.',
     images: [
       {
         url: '/og-image.png',
@@ -68,9 +68,9 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Warvel — Pick a side. Beat the bot.',
+    title: 'Warvel — Pick a side. Find a rival.',
     description:
-      'Team Avengers vs Team Doom. Draft four cards and play four stat rounds.',
+      'Team Avengers vs Team Doom. Draft four cards and battle a live rival—or the bot—in four stat rounds.',
     images: ['/og-image.png'],
   },
 };
