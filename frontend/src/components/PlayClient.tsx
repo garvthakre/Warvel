@@ -521,6 +521,7 @@ export function PlayClient({
     (side: Side) => {
       closeActiveWs();
       const wsUrl = buildMatchWsUrl(side);
+      console.info('[warvel:matchmaking] starting search', { side, wsUrl });
       const searchWindowMs =
         searchTimeoutMsOverride ?? APP_CONFIG.matchmaking.searchTimeoutMs;
       const connectWindowMs =
@@ -594,6 +595,10 @@ export function PlayClient({
 
       const triggerBotFallback = (reason: string) => {
         if (settled) return;
+        console.warn('[warvel:matchmaking] falling back to bot', {
+          side,
+          reason,
+        });
         settled = true;
         setWsConnected(false);
         setSearchFallbackReason(reason);
@@ -635,6 +640,11 @@ export function PlayClient({
 
         const handlePreOpenDropOrClose = (reason: string) => {
           if (settled || inMatch || retriedThisAttempt) return;
+          console.warn('[warvel:matchmaking] socket dropped', {
+            side,
+            reason,
+            opened,
+          });
           retriedThisAttempt = true;
           setWsConnected(false);
           if (pingInterval !== undefined) {
@@ -654,11 +664,13 @@ export function PlayClient({
         };
 
         try {
+          console.info('[warvel:matchmaking] opening socket', { side, wsUrl });
           const ws = new WebSocket(wsUrl);
           wsRef.current = ws;
 
           ws.onopen = () => {
             opened = true;
+            console.info('[warvel:matchmaking] socket open', { side, wsUrl });
             if (connectDeadlineTimer !== undefined) {
               window.clearTimeout(connectDeadlineTimer);
               connectDeadlineTimer = undefined;
@@ -684,11 +696,22 @@ export function PlayClient({
             }, APP_CONFIG.matchmaking.wsPingIntervalMs);
           };
 
-          ws.onerror = () => {
+          ws.onerror = (event) => {
+            console.error('[warvel:matchmaking] socket error', {
+              side,
+              wsUrl,
+              event,
+            });
             handlePreOpenDropOrClose('Connection error');
           };
 
-          ws.onclose = () => {
+          ws.onclose = (event) => {
+            console.warn('[warvel:matchmaking] socket closed', {
+              side,
+              code: event.code,
+              reason: event.reason,
+              wasClean: event.wasClean,
+            });
             handlePreOpenDropOrClose('Connection closed');
           };
 
@@ -696,6 +719,21 @@ export function PlayClient({
             try {
               const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
               const type = String(msg.type ?? '');
+
+              if (
+                type === 'SEARCHING' ||
+                type === 'MATCH_FOUND' ||
+                type === 'BOT_FALLBACK'
+              ) {
+                console.info('[warvel:matchmaking] server message', {
+                  side,
+                  type,
+                  queueDepth: msg.queueDepth,
+                  workerPid: msg.workerPid,
+                  matchId: msg.matchId,
+                  reason: msg.reason,
+                });
+              }
 
               if (type === 'PING') {
                 if (typeof msg.queueDepth === 'number') {
