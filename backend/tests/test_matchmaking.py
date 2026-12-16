@@ -146,3 +146,31 @@ def test_cancel_search_removes_ghost_and_disconnect_triggers_bot_takeover():
         # ws1 closed! ws0 should receive RIVAL_BOT_TAKEOVER and continue seamlessly
         msg = ws0.receive_json()
         assert msg["type"] == "RIVAL_BOT_TAKEOVER"
+
+
+def test_server_queue_timeout_emits_bot_fallback_and_ping_pong_and_health():
+    cfg = MatchConfig(
+        search_timeout_seconds=0.15,
+        queue_ping_seconds=1.0,
+    )
+    app = create_app(match_config_override=cfg)
+    client = TestClient(app)
+
+    health_res = client.get("/health")
+    assert health_res.json()["wsEnabled"] is True
+    assert isinstance(health_res.json()["workerPid"], int)
+
+    with client.websocket_connect("/ws/match?side=doom") as ws:
+        searching = ws.receive_json()
+        assert searching["type"] == "SEARCHING"
+        assert searching["queueTimeoutMs"] == 150
+        assert searching["queueDepth"] == 1
+        assert isinstance(searching["workerPid"], int)
+
+        ws.send_json({"type": "PING"})
+        pong = ws.receive_json()
+        assert pong["type"] == "PONG"
+
+        fallback = ws.receive_json()
+        assert fallback["type"] == "BOT_FALLBACK"
+        assert fallback["reason"] == "queue_timeout"
