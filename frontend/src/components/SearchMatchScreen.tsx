@@ -5,7 +5,7 @@ import { SideEmblem } from '@/components/LandingClient';
 import { SideBand } from '@/components/SideBand';
 import type { Side } from '@/config';
 
-export type SearchStatus = 'searching' | 'found' | 'fallback_bot';
+export type SearchStatus = 'connecting' | 'searching' | 'found' | 'fallback_bot';
 
 interface SearchMatchScreenProps {
   playerSide: Side;
@@ -13,6 +13,10 @@ interface SearchMatchScreenProps {
   status: SearchStatus;
   wsConnected?: boolean;
   searchTimeoutMs: number;
+  queueDepth?: number | null;
+  workerPid?: number | null;
+  fallbackReason?: string | null;
+  onPlayBotNow?: () => void;
   onCancel: () => void;
 }
 
@@ -22,19 +26,48 @@ export function SearchMatchScreen({
   status,
   wsConnected = false,
   searchTimeoutMs,
+  queueDepth = null,
+  workerPid = null,
+  fallbackReason = null,
+  onPlayBotNow,
   onCancel,
 }: SearchMatchScreenProps) {
   const [secondsLeft, setSecondsLeft] = useState(
     Math.max(1, Math.ceil(searchTimeoutMs / 1000))
   );
+  const [connectElapsedSec, setConnectElapsedSec] = useState(0);
   const [scanSide, setScanSide] = useState<Side>(
     playerSide === 'avengers' ? 'doom' : 'avengers'
   );
 
   useEffect(() => {
+    if (status !== 'connecting') return;
+
+    const startedAt = Date.now();
+    const syncId = window.setTimeout(() => {
+      setConnectElapsedSec(0);
+    }, 0);
+    const tickId = window.setInterval(() => {
+      setConnectElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 400);
+    const scanId = window.setInterval(() => {
+      setScanSide((prev) => (prev === 'avengers' ? 'doom' : 'avengers'));
+    }, 450);
+
+    return () => {
+      window.clearTimeout(syncId);
+      window.clearInterval(tickId);
+      window.clearInterval(scanId);
+    };
+  }, [status]);
+
+  useEffect(() => {
     if (status !== 'searching') return;
 
     const deadline = Date.now() + searchTimeoutMs;
+    const syncId = window.setTimeout(() => {
+      setSecondsLeft(Math.max(1, Math.ceil(searchTimeoutMs / 1000)));
+    }, 0);
     const tickId = window.setInterval(() => {
       const rem = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       setSecondsLeft(rem);
@@ -45,6 +78,7 @@ export function SearchMatchScreen({
     }, 450);
 
     return () => {
+      window.clearTimeout(syncId);
       window.clearInterval(tickId);
       window.clearInterval(scanId);
     };
@@ -52,25 +86,53 @@ export function SearchMatchScreen({
 
   const effectiveRivalSide: Side =
     rivalSide ?? (playerSide === 'avengers' ? 'doom' : 'avengers');
-  const displayRivalSide = status === 'searching' ? scanSide : effectiveRivalSide;
+  const displayRivalSide =
+    status === 'connecting' || status === 'searching'
+      ? scanSide
+      : effectiveRivalSide;
+
+  const isWakingSlow = status === 'connecting' && connectElapsedSec >= 3;
 
   const statusHeadline =
     status === 'found'
       ? 'Rival found'
       : status === 'fallback_bot'
         ? 'No rival online — deploying bot'
-        : 'Searching for rival';
+        : status === 'connecting'
+          ? isWakingSlow
+            ? 'Waking server'
+            : 'Connecting to arena'
+          : 'Searching for rival';
 
   const statusTag =
     status === 'found'
       ? 'LIVE PVP'
       : status === 'fallback_bot'
         ? 'BOT FALLBACK'
-        : `${secondsLeft}s`;
+        : status === 'connecting'
+          ? isWakingSlow
+            ? `WAKE ${connectElapsedSec}s`
+            : 'CONNECTING'
+          : `${secondsLeft}s`;
+
+  const rivalSubLabel =
+    status === 'found'
+      ? 'Matched'
+      : status === 'fallback_bot'
+        ? fallbackReason ?? 'Taking over'
+        : status === 'connecting'
+          ? isWakingSlow
+            ? 'Cold start (~30s max)'
+            : 'Opening socket...'
+          : wsConnected
+            ? workerPid !== null
+              ? `Queue active · #${workerPid}`
+              : 'Queue active'
+            : 'Connecting...';
 
   return (
     <div className="flex flex-col gap-5 py-2">
-      {/* Status Banner + 8-Ball-Pool-style Search Countdown Line */}
+      {/* Status Banner + Two-Phase Connection / Search Timer */}
       <section
         className="theater-panel bg-surface-elevated p-4 space-y-3"
         aria-label="Matchmaking search"
@@ -83,7 +145,9 @@ export function SearchMatchScreen({
                   ? 'bg-win-green'
                   : status === 'fallback_bot'
                     ? 'bg-avengers'
-                    : 'animate-pulse bg-doom'
+                    : status === 'connecting'
+                      ? 'animate-pulse bg-ink-muted'
+                      : 'animate-pulse bg-doom'
               }`}
               aria-hidden="true"
             />
@@ -96,15 +160,46 @@ export function SearchMatchScreen({
           </span>
         </div>
 
-        {status === 'searching' && (
-          <div className="h-2.5 w-full overflow-hidden rounded-xs border border-line-strong bg-surface">
-            <div
-              className={`timer-line h-full w-full ${
-                playerSide === 'avengers' ? 'bg-avengers' : 'bg-doom'
-              }`}
-              style={{ animationDuration: `${searchTimeoutMs}ms` }}
-            />
+        {status === 'connecting' && (
+          <div className="space-y-1.5">
+            <div className="h-2.5 w-full overflow-hidden rounded-xs border border-line-strong bg-surface">
+              <div
+                className={`h-full w-1/3 animate-pulse ${
+                  playerSide === 'avengers' ? 'bg-avengers/70' : 'bg-doom/70'
+                }`}
+              />
+            </div>
+            <p className="font-mono text-[11px] text-ink-muted">
+              {isWakingSlow
+                ? 'Waiting for server wake-up before the 15s player search starts.'
+                : 'Linking to matchmaking queue...'}
+            </p>
           </div>
+        )}
+
+        {status === 'searching' && (
+          <div className="space-y-1.5">
+            <div className="h-2.5 w-full overflow-hidden rounded-xs border border-line-strong bg-surface">
+              <div
+                key={`search-bar-${searchTimeoutMs}`}
+                className={`timer-line h-full w-full ${
+                  playerSide === 'avengers' ? 'bg-avengers' : 'bg-doom'
+                }`}
+                style={{ animationDuration: `${searchTimeoutMs}ms` }}
+              />
+            </div>
+            {queueDepth !== null && (
+              <p className="font-mono text-[11px] text-ink-muted">
+                In live queue ({queueDepth} waiting) · Bot fallback if no rival joins
+              </p>
+            )}
+          </div>
+        )}
+
+        {status === 'fallback_bot' && fallbackReason && (
+          <p className="font-mono text-[11px] text-ink-muted">
+            Reason: {fallbackReason}
+          </p>
         )}
       </section>
 
@@ -170,7 +265,7 @@ export function SearchMatchScreen({
               side={displayRivalSide}
               size={44}
               className={
-                status === 'searching'
+                status === 'connecting' || status === 'searching'
                   ? 'opacity-50 text-ink-muted'
                   : displayRivalSide === 'avengers'
                     ? 'text-avengers'
@@ -178,7 +273,7 @@ export function SearchMatchScreen({
               }
             />
             <span className="display-text text-2xl text-ink-light">
-              {status === 'searching'
+              {status === 'connecting' || status === 'searching'
                 ? 'Scanning...'
                 : status === 'found'
                   ? effectiveRivalSide === 'avengers'
@@ -189,24 +284,27 @@ export function SearchMatchScreen({
                     : 'Doom Bot'}
             </span>
             <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-ink-muted">
-              {status === 'searching'
-                ? wsConnected
-                  ? 'Queue active'
-                  : 'Connecting...'
-                : status === 'found'
-                  ? 'Matched'
-                  : 'Taking over'}
+              {rivalSubLabel}
             </span>
           </div>
         </div>
       </section>
 
-      {status === 'searching' && (
-        <div className="max-w-[420px]">
+      {(status === 'connecting' || status === 'searching') && (
+        <div className="flex max-w-[420px] flex-col gap-2 sm:flex-row">
+          {onPlayBotNow && (
+            <button
+              type="button"
+              onClick={onPlayBotNow}
+              className="theater-btn flex-1 border-line-strong bg-surface px-4 py-3 font-display text-[18px] font-extrabold uppercase tracking-wide text-ink-light hover:brightness-110"
+            >
+              Play bot now
+            </button>
+          )}
           <button
             type="button"
             onClick={onCancel}
-            className="theater-btn w-full border-line bg-surface-elevated px-4 py-3 font-display text-[20px] font-extrabold uppercase tracking-wide text-ink-muted hover:text-ink-light"
+            className="theater-btn flex-1 border-line bg-surface-elevated px-4 py-3 font-display text-[18px] font-extrabold uppercase tracking-wide text-ink-muted hover:text-ink-light"
           >
             Cancel
           </button>
