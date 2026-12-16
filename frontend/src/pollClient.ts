@@ -73,6 +73,7 @@ export async function fetchPoll(signal?: AbortSignal): Promise<PollData> {
 export async function submitVote(side: Side): Promise<PollData> {
   const res = await fetch(buildApiUrl('/api/vote'), {
     method: 'POST',
+    keepalive: true,
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
