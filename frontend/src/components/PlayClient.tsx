@@ -6,10 +6,12 @@ import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalSt
 import { trackEvent } from '@/analytics';
 import { Card } from '@/components/Card';
 import { Footer } from '@/components/Footer';
+import { HowToPlayCard } from '@/components/HowToPlayCard';
 import { SideEmblem } from '@/components/LandingClient';
 import { SearchMatchScreen, type SearchStatus } from '@/components/SearchMatchScreen';
 import { ShareButton } from '@/components/ShareButton';
 import { SideBand } from '@/components/SideBand';
+import { STAT_META, StatIcon } from '@/components/StatMeta';
 import { Tray } from '@/components/Tray';
 import { APP_CONFIG, type Side, type StatKey } from '@/config';
 import charactersJson from '@/data/characters.json';
@@ -32,9 +34,9 @@ import {
 } from '@/game';
 import type { ResultMediaMap } from '@/lib/artFiles';
 import { buildMatchWsUrl } from '@/pollClient';
-import { getStoredSide, getVotedSide } from '@/storage';
+import { getStoredSide, getVotedSide, hasSeenHowToPlay, setSeenHowToPlay } from '@/storage';
 
-type GamePhase = 'SEARCHING' | 'DRAFT' | 'RECAP' | 'BATTLE' | 'RESULT';
+type GamePhase = 'BRIEFING' | 'SEARCHING' | 'DRAFT' | 'RECAP' | 'BATTLE' | 'RESULT';
 type MatchMode = 'bot' | 'pvp';
 
 interface MatchState {
@@ -45,7 +47,9 @@ interface MatchState {
   pvpPicker: 'you' | 'rival';
   pvpDraftTimeoutMs: number;
   pvpRevealMs: number;
+  pvpRecapTimeoutMs: number;
   pvpBattleTimeoutMs: number;
+  pvpRoundResultTimeoutMs: number;
   pvpUnusedRivalCount: number;
   pvpWaitingRival: boolean;
   pvpRivalLockedIn: boolean;
@@ -71,6 +75,7 @@ interface MatchState {
 }
 
 type MatchAction =
+  | { type: 'SHOW_BRIEFING' }
   | { type: 'START_SEARCHING'; status?: SearchStatus }
   | { type: 'SET_SEARCH_STATUS'; status: SearchStatus; rivalSide?: Side | null }
   | { type: 'RESET_BOT'; pairs: DraftPair[]; statOrder: StatKey[] }
@@ -92,7 +97,7 @@ type MatchAction =
       yourHand: Character[];
       rivalCard: Character;
     }
-  | { type: 'PVP_RECAP'; statOrder: StatKey[]; yourHand: Character[] }
+  | { type: 'PVP_RECAP'; statOrder: StatKey[]; yourHand: Character[]; timeoutMs: number }
   | {
       type: 'PVP_BATTLE_ROUND';
       roundIndex: number;
@@ -102,7 +107,7 @@ type MatchAction =
     }
   | { type: 'PVP_RIVAL_LOCKED_IN' }
   | { type: 'PVP_SET_WAITING'; waiting: boolean }
-  | { type: 'PVP_ROUND_RESULT'; result: RoundResult }
+  | { type: 'PVP_ROUND_RESULT'; result: RoundResult; nextTimeoutMs: number }
   | {
       type: 'PVP_MATCH_RESULT';
       matchResult: MatchResult;
@@ -127,9 +132,11 @@ function createEmptyState(): MatchState {
     searchStatus: 'connecting',
     pvpRivalSide: null,
     pvpPicker: 'you',
-    pvpDraftTimeoutMs: 10_000,
-    pvpRevealMs: 2_200,
-    pvpBattleTimeoutMs: 12_000,
+    pvpDraftTimeoutMs: 25_000,
+    pvpRevealMs: 5_000,
+    pvpRecapTimeoutMs: 15_000,
+    pvpBattleTimeoutMs: 30_000,
+    pvpRoundResultTimeoutMs: 7_000,
     pvpUnusedRivalCount: 4,
     pvpWaitingRival: false,
     pvpRivalLockedIn: false,
@@ -171,6 +178,11 @@ function maskToDraftCharacter(raw: { id: string; hint: string }): Character {
 
 function matchReducer(state: MatchState, action: MatchAction): MatchState {
   switch (action.type) {
+    case 'SHOW_BRIEFING':
+      return {
+        ...createEmptyState(),
+        phase: 'BRIEFING',
+      };
     case 'START_SEARCHING':
       return {
         ...createEmptyState(),
@@ -245,6 +257,7 @@ function matchReducer(state: MatchState, action: MatchAction): MatchState {
         phase: 'RECAP',
         statOrder: action.statOrder,
         playerHand: action.yourHand,
+        pvpRecapTimeoutMs: action.timeoutMs,
         draftRevealing: false,
         botThinking: false,
         pvpWaitingRival: false,
@@ -278,6 +291,7 @@ function matchReducer(state: MatchState, action: MatchAction): MatchState {
         ...state,
         currentRoundResult: action.result,
         roundResults: [...state.roundResults, action.result],
+        pvpRoundResultTimeoutMs: action.nextTimeoutMs,
         playedPlayerIds: [
           ...state.playedPlayerIds,
           action.result.playerCard.id,
@@ -433,8 +447,32 @@ interface PlayClientProps {
 }
 
 const subscribeNoop = () => () => {};
-const DEFAULT_DRAFT_PICK_TIMEOUT_MS = 10_000;
-const DEFAULT_DRAFT_REVEAL_MS = 2_200;
+const DEFAULT_DRAFT_PICK_TIMEOUT_MS = 25_000;
+const DEFAULT_DRAFT_REVEAL_MS = 5_000;
+const URGENT_SECONDS_THRESHOLD = 8;
+
+function useCountdownSeconds(active: boolean, durationMs: number): number {
+  const [secondsLeft, setSecondsLeft] = useState(
+    Math.max(1, Math.ceil(durationMs / 1000))
+  );
+
+  useEffect(() => {
+    if (!active) return;
+    const deadline = Date.now() + durationMs;
+    const syncId = window.setTimeout(() => {
+      setSecondsLeft(Math.max(1, Math.ceil(durationMs / 1000)));
+    }, 0);
+    const tickId = window.setInterval(() => {
+      setSecondsLeft(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
+    }, 200);
+    return () => {
+      window.clearTimeout(syncId);
+      window.clearInterval(tickId);
+    };
+  }, [active, durationMs]);
+
+  return secondsLeft;
+}
 
 export function PlayClient({
   rng = Math.random,
@@ -457,10 +495,11 @@ export function PlayClient({
   );
   const playerSide = mounted ? (getStoredSide() ?? getVotedSide()) : null;
   const [announcement, setAnnouncement] = useState('');
+  const [showRulesModal, setShowRulesModal] = useState(false);
   const [pickSecondsLeft, setPickSecondsLeft] = useState(
     Math.ceil(draftPickTimeoutMs / 1000)
   );
-  const [battleSecondsLeft, setBattleSecondsLeft] = useState(12);
+  const [battleSecondsLeft, setBattleSecondsLeft] = useState(30);
   const [wsConnected, setWsConnected] = useState(false);
   const [activeSearchMs, setActiveSearchMs] = useState<number>(
     searchTimeoutMsOverride ?? APP_CONFIG.matchmaking.searchTimeoutMs
@@ -817,7 +856,7 @@ export function PlayClient({
                   type: 'PVP_DRAFT_PAIR',
                   pairIndex: Number(msg.pairIndex ?? 0),
                   picker: msg.picker === 'you' ? 'you' : 'rival',
-                  timeoutMs: Number(msg.timeoutMs ?? 10_000),
+                  timeoutMs: Number(msg.timeoutMs ?? 25_000),
                   pair: [
                     maskToDraftCharacter(rawPair[0]),
                     maskToDraftCharacter(rawPair[1]),
@@ -834,7 +873,7 @@ export function PlayClient({
                   type: 'PVP_DRAFT_REVEAL',
                   pairIndex: Number(msg.pairIndex ?? 0),
                   picker: msg.picker === 'you' ? 'you' : 'rival',
-                  revealMs: Number(msg.revealMs ?? 2_200),
+                  revealMs: Number(msg.revealMs ?? 5_000),
                   cards: [cards[0], cards[1]],
                   pickedCardId: String(msg.pickedCardId ?? ''),
                   yourHand: (msg.yourHand as Character[]) ?? [],
@@ -848,6 +887,7 @@ export function PlayClient({
                   type: 'PVP_RECAP',
                   statOrder: (msg.statOrder as StatKey[]) ?? [],
                   yourHand: (msg.yourHand as Character[]) ?? [],
+                  timeoutMs: Number(msg.timeoutMs ?? 15_000),
                 });
                 return;
               }
@@ -857,7 +897,7 @@ export function PlayClient({
                   type: 'PVP_BATTLE_ROUND',
                   roundIndex: Number(msg.roundIndex ?? 0),
                   stat: msg.stat as StatKey,
-                  timeoutMs: Number(msg.timeoutMs ?? 12_000),
+                  timeoutMs: Number(msg.timeoutMs ?? 30_000),
                   unusedRivalCount: Number(msg.unusedRivalCount ?? 1),
                 });
                 return;
@@ -870,7 +910,11 @@ export function PlayClient({
 
               if (type === 'ROUND_RESULT') {
                 const res = msg.result as RoundResult;
-                dispatch({ type: 'PVP_ROUND_RESULT', result: res });
+                dispatch({
+                  type: 'PVP_ROUND_RESULT',
+                  result: res,
+                  nextTimeoutMs: Number(msg.nextTimeoutMs ?? 7_000),
+                });
                 return;
               }
 
@@ -924,7 +968,7 @@ export function PlayClient({
     routerRef.current = router;
   }, [startMatchmakingOrBot, closeActiveWs, router]);
 
-  // Redirect to / if no stored/voted side; otherwise start matchmaking cleanly (StrictMode-safe)
+  // Redirect to / if no stored/voted side; show first-time briefing before matchmaking, or start matchmaking directly
   useEffect(() => {
     if (!mounted) return;
     if (!playerSide) {
@@ -934,7 +978,11 @@ export function PlayClient({
     let cancelled = false;
     queueMicrotask(() => {
       if (!cancelled) {
-        startMatchRef.current(playerSide);
+        if (!hasSeenHowToPlay()) {
+          dispatch({ type: 'SHOW_BRIEFING' });
+        } else {
+          startMatchRef.current(playerSide);
+        }
       }
     });
     return () => {
@@ -1156,24 +1204,81 @@ export function PlayClient({
     }
   }, [state.phase, state.matchResult, playerSide]);
 
+  const recapSecondsLeft = useCountdownSeconds(
+    state.mode === 'pvp' && state.phase === 'RECAP',
+    state.pvpRecapTimeoutMs
+  );
+  const roundResultSecondsLeft = useCountdownSeconds(
+    state.mode === 'pvp' &&
+      state.phase === 'BATTLE' &&
+      state.currentRoundResult !== null,
+    state.pvpRoundResultTimeoutMs
+  );
+
   if (!mounted || !playerSide) {
     return null;
   }
 
-  if (state.phase !== 'SEARCHING' && state.pairs.length === 0 && state.playerHand.length === 0) {
+  if (
+    state.phase !== 'BRIEFING' &&
+    state.phase !== 'SEARCHING' &&
+    state.pairs.length === 0 &&
+    state.playerHand.length === 0
+  ) {
     return null;
   }
 
   const phaseLabel =
-    state.phase === 'SEARCHING'
-      ? 'Matchmaking'
-      : state.phase === 'DRAFT'
-        ? `Draft ${state.pairIndex + 1} of 4`
-        : state.phase === 'RECAP'
-          ? 'Recap'
-          : state.phase === 'BATTLE'
-            ? `Round ${state.roundIndex + 1} of 4`
-            : 'Result';
+    state.phase === 'BRIEFING'
+      ? 'How to Play'
+      : state.phase === 'SEARCHING'
+        ? 'Matchmaking'
+        : state.phase === 'DRAFT'
+          ? `Draft ${state.pairIndex + 1} of 4`
+          : state.phase === 'RECAP'
+            ? 'Recap'
+            : state.phase === 'BATTLE'
+              ? `Round ${state.roundIndex + 1} of 4`
+              : 'Result';
+
+  const handleFinishBriefing = () => {
+    setSeenHowToPlay(true);
+    setAnnouncement('Starting match.');
+    startMatchmakingOrBot(playerSide);
+  };
+
+  const renderRoundStepper = () => (
+    <ol
+      className="flex flex-wrap items-center gap-1.5"
+      aria-label="Four round stat order"
+    >
+      {state.statOrder.map((stat, index) => {
+        const meta = STAT_META[stat];
+        const isCurrent = index === state.roundIndex;
+        const isComplete = index < state.roundIndex;
+        return (
+          <li key={`${stat}-${index}`} className="inline-flex items-center gap-1.5">
+            <span
+              className={`inline-flex items-center gap-1 rounded-xs border px-2 py-1 font-mono text-[10px] font-bold uppercase tracking-wider ${
+                isCurrent
+                  ? `${meta.pillClass} ring-1 ring-current/25`
+                  : isComplete
+                    ? 'border-win-green/40 bg-win-green/10 text-win-green'
+                    : 'border-line bg-surface-card text-ink-muted'
+              }`}
+              aria-current={isCurrent ? 'step' : undefined}
+            >
+              <StatIcon stat={stat} size={12} className={isCurrent ? meta.textClass : ''} />
+              {isComplete ? '✓ ' : ''}{meta.short}
+            </span>
+            {index < state.statOrder.length - 1 && (
+              <span className="text-xs text-ink-muted" aria-hidden="true">→</span>
+            )}
+          </li>
+        );
+      })}
+    </ol>
+  );
 
   const handleCancelSearch = () => {
     closeActiveWs();
@@ -1350,6 +1455,14 @@ export function PlayClient({
             ← <span className="text-xs uppercase">Home</span>
           </Link>
           <div className="flex items-center gap-2 pr-2">
+            <button
+              type="button"
+              onClick={() => setShowRulesModal(true)}
+              className="inline-flex min-h-[36px] items-center rounded-xs border border-line px-2 font-mono text-xs font-bold uppercase tracking-wider text-ink-muted hover:border-line-strong hover:text-ink-light"
+              aria-label="Open how to play guide"
+            >
+              ? <span className="ml-1 hidden sm:inline">Rules</span>
+            </button>
             {state.phase !== 'SEARCHING' && (
               <span
                 className={`rounded-xs border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${
@@ -1384,6 +1497,15 @@ export function PlayClient({
       )}
 
       <main className="flex-1">
+        {state.phase === 'BRIEFING' && (
+          <HowToPlayCard
+            playerSide={playerSide}
+            mode="briefing"
+            ctaLabel="Understood — Find Match"
+            onContinue={handleFinishBriefing}
+          />
+        )}
+
         {state.phase === 'SEARCHING' && (
           <SearchMatchScreen
             playerSide={playerSide}
@@ -1570,23 +1692,18 @@ export function PlayClient({
               <p className="text-base font-semibold text-ink-light">
                 Plan your hand. Every card plays once.
               </p>
-              <div
-                className="mt-3 flex flex-wrap items-center gap-2"
-                aria-label="Round order"
-              >
-                {state.statOrder.map((stat, idx) => (
-                  <span key={stat} className="inline-flex items-center gap-2">
-                    <span className="rounded-xs border border-line-strong bg-surface-elevated px-3 py-1 font-mono text-xs font-bold uppercase tracking-wider text-ink-light">
-                      {statLabel(stat)}
-                    </span>
-                    {idx < state.statOrder.length - 1 && (
-                      <span className="font-mono text-sm font-bold text-ink-muted">
-                        →
-                      </span>
-                    )}
-                  </span>
-                ))}
-              </div>
+              <div className="mt-3">{renderRoundStepper()}</div>
+              {state.mode === 'pvp' && (
+                <p
+                  className={`mt-3 font-mono text-xs font-bold uppercase tracking-wider ${
+                    recapSecondsLeft <= URGENT_SECONDS_THRESHOLD
+                      ? 'text-loss-red'
+                      : 'text-ink-muted'
+                  }`}
+                >
+                  Battle begins in {recapSecondsLeft}s
+                </p>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -1617,13 +1734,22 @@ export function PlayClient({
 
         {state.phase === 'BATTLE' && currentRoundStat && (
           <div className="flex flex-col gap-4">
-            <div className="theater-panel flex items-center justify-between bg-surface-elevated px-3.5 py-3">
-              <h1 className="display-text text-[28px] text-ink-light md:text-[32px]">
-                ROUND {state.roundIndex + 1}: {statLabel(currentRoundStat)}
-              </h1>
-              <div className="mono-num text-right text-sm font-bold text-ink-light">
-                {playerScore} – {botScore}
+            <div className="theater-panel bg-surface-elevated px-3.5 py-3">
+              <div className="flex items-center justify-between gap-3">
+                <h1 className="display-text inline-flex items-center gap-2 text-[28px] text-ink-light md:text-[32px]">
+                  <StatIcon
+                    stat={currentRoundStat}
+                    size={25}
+                    className={STAT_META[currentRoundStat].textClass}
+                  />
+                  ROUND {state.roundIndex + 1}:{' '}
+                  {STAT_META[currentRoundStat].full.toUpperCase()}
+                </h1>
+                <div className="mono-num shrink-0 text-right text-sm font-bold text-ink-light">
+                  {playerScore} – {botScore}
+                </div>
               </div>
+              <div className="mt-3">{renderRoundStepper()}</div>
             </div>
 
             {state.mode === 'pvp' && !state.currentRoundResult && (
@@ -1636,7 +1762,13 @@ export function PlayClient({
                         ? 'Rival locked in — pick your card'
                         : 'Play your card before timer ends'}
                   </span>
-                  <span className="mono-num text-avengers">
+                  <span
+                    className={`mono-num ${
+                      battleSecondsLeft <= URGENT_SECONDS_THRESHOLD
+                        ? 'animate-pulse text-loss-red'
+                        : 'text-ink-light'
+                    }`}
+                  >
                     {battleSecondsLeft}s
                   </span>
                 </div>
@@ -1681,6 +1813,21 @@ export function PlayClient({
                         : 'D'}
                   </span>
                 </div>
+
+                {state.mode === 'pvp' && (
+                  <p
+                    className={`font-mono text-xs font-bold uppercase tracking-wider ${
+                      roundResultSecondsLeft <= URGENT_SECONDS_THRESHOLD
+                        ? 'text-loss-red'
+                        : 'text-ink-muted'
+                    }`}
+                  >
+                    {state.roundIndex === 3
+                      ? 'Results finalize'
+                      : 'Next round begins'}{' '}
+                    in {roundResultSecondsLeft}s
+                  </p>
+                )}
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
@@ -1778,6 +1925,7 @@ export function PlayClient({
                             unusedPlayerCards[0].image ??
                             artMap[unusedPlayerCards[0].id]
                           }
+                          highlightedStat={currentRoundStat}
                         />
                       </div>
                       <button
@@ -1804,6 +1952,7 @@ export function PlayClient({
                             variant="hand"
                             card={card}
                             portraitSrc={card.image ?? artMap[card.id]}
+                            highlightedStat={currentRoundStat}
                             selected={state.selectedBattleCardId === card.id}
                             dimmed={
                               state.selectedBattleCardId !== null &&
@@ -2103,6 +2252,24 @@ export function PlayClient({
           </div>
         )}
       </main>
+
+      {showRulesModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-end bg-black/65 p-4 backdrop-blur-sm sm:items-center sm:justify-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label="How to play guide"
+        >
+          <div className="max-h-[90dvh] w-full max-w-[760px] overflow-y-auto">
+            <HowToPlayCard
+              playerSide={playerSide}
+              mode="modal"
+              ctaLabel="Close guide"
+              onContinue={() => setShowRulesModal(false)}
+            />
+          </div>
+        </div>
+      )}
       <Footer />
     </div>
   );
