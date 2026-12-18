@@ -203,6 +203,22 @@ export function SearchMatchScreen({
         )}
       </section>
 
+      {(status === 'connecting' || status === 'searching') && (
+        <section
+          className="rounded border border-line bg-surface-card p-3"
+          aria-label="Match briefing"
+        >
+          <p className="font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-ink-muted">
+            While we find a rival
+          </p>
+          <ol className="mt-2 grid grid-cols-3 gap-2 text-[11px] leading-snug text-ink-light">
+            <li><span className="text-avengers">01</span> Draft blind</li>
+            <li><span className="text-avengers">02</span> Save your cards</li>
+            <li><span className="text-avengers">03</span> Win each stat</li>
+          </ol>
+        </section>
+      )}
+
       {/* Dual Player vs Rival Matchup Cards */}
       <section className="relative grid grid-cols-2 items-stretch gap-3 md:gap-4">
         {/* Player Slot */}
