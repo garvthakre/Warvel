@@ -28,11 +28,13 @@ logger = logging.getLogger("warvel.matchmaking")
 
 @dataclass(frozen=True)
 class MatchConfig:
-    draft_pick_seconds: float = 10.0
-    draft_reveal_seconds: float = 2.2
-    recap_seconds: float = 6.0
-    battle_pick_seconds: float = 12.0
-    round_result_seconds: float = 4.0
+    # Generous limits give new players time to read the board. A phase still
+    # advances as soon as both live players confirm, so fast games stay fast.
+    draft_pick_seconds: float = 25.0
+    draft_reveal_seconds: float = 5.0
+    recap_seconds: float = 15.0
+    battle_pick_seconds: float = 30.0
+    round_result_seconds: float = 7.0
     match_intro_seconds: float = 0.8
     bot_think_seconds: float = 0.7
     room_ttl_seconds: float = 180.0
