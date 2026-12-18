@@ -253,7 +253,13 @@ export function Card({
                 value={card[stat]}
                 accentSide={bandSide}
                 highlighted={
-                  variant === 'revealed' && highlightedStat === stat
+                  (variant === 'revealed' || variant === 'hand') &&
+                  highlightedStat === stat
+                }
+                dimmed={
+                  (variant === 'revealed' || variant === 'hand') &&
+                  highlightedStat !== undefined &&
+                  highlightedStat !== stat
                 }
               />
             ))}
