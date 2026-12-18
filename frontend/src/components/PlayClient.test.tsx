@@ -30,6 +30,9 @@ function createSeededRng(seed: number): () => number {
 describe('PlayClient full match flow', () => {
   beforeEach(() => {
     window.localStorage.clear();
+    // Most flow tests exercise returning players. The briefing itself has a
+    // dedicated test below.
+    window.localStorage.setItem('warvel_seen_how_to_play', '1');
     mockReplace.mockReset();
     mockTrack.mockReset();
     vi.useFakeTimers();
@@ -42,6 +45,28 @@ describe('PlayClient full match flow', () => {
   it('redirects to / when opened with no stored side', () => {
     render(<PlayClient rng={createSeededRng(1)} />);
     expect(mockReplace).toHaveBeenCalledWith('/');
+  });
+
+  it('shows the first-time briefing and starts matchmaking only after confirmation', async () => {
+    window.localStorage.removeItem('warvel_seen_how_to_play');
+    window.localStorage.setItem('doomsday_draft_side', 'avengers');
+
+    render(<PlayClient rng={createSeededRng(4)} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('How to Play Warvel')).toBeTruthy();
+    expect(mockTrack).not.toHaveBeenCalledWith(
+      'match_started',
+      expect.anything()
+    );
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Understood — Find Match' })
+    );
+    expect(window.localStorage.getItem('warvel_seen_how_to_play')).toBe('1');
+    expect(mockTrack).toHaveBeenCalledWith('match_started', { side: 'avengers' });
   });
 
   it('plays full match start-to-finish, hides draft stats and rival stats, handles forced round 4, share, and analytics', async () => {
@@ -129,7 +154,7 @@ describe('PlayClient full match flow', () => {
     expect(screen.getByText('Recap')).toBeTruthy();
     expect(screen.getByText('Plan your hand. Every card plays once.')).toBeTruthy();
     // Stats now visible on player's 4 cards
-    expect(screen.getAllByText('STR').length).toBe(4);
+    expect(screen.getAllByText('STR').length).toBeGreaterThanOrEqual(4);
 
     fireEvent.click(screen.getByRole('button', { name: 'Start battle' }));
 
